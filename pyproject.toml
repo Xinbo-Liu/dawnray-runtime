@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dawnray-runtime"
+version = "0.1.0b1"
+description = "A Python runtime that helps AI agents resume interrupted tasks"
+readme = "PYPI.md"
+keywords = ["agents", "asyncio", "tool-calling", "recovery", "idempotency"]
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["dawnray_runtime"]
+
+[tool.setuptools.package-data]
+dawnray_runtime = ["py.typed"]

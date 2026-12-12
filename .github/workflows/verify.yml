@@ -1,0 +1,139 @@
+name: Verify runtime
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: Leave blank to verify only. Repeat the protected tag to create a GitHub release.
+        required: false
+        type: string
+      publish_pypi:
+        description: Also submit the same distributions to the PyPI approval step after the GitHub release.
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' && github.event.repository.owner.type == 'User' && vars.PUBLIC_REPOSITORY == github.repository && github.repository || '' }}
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check version, documentation and release destination
+        id: plan
+        env:
+          CONFIRM_TAG: ${{ inputs.publish_tag }}
+          PYPI: ${{ inputs.publish_pypi }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          channel=$(python -I scripts/build_release.py --check-only --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG")
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          if [[ -n "$CONFIRM_TAG" || "$PYPI" == true ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -z "$PUBLIC_REPO" || "$PROTECTED" != true ||
+                  -z "$RELEASE_TAG" || "$CONFIRM_TAG" != "$RELEASE_TAG" ]]; then
+              echo "::error::Select a protected tag in the configured personal public repository and repeat its exact name."
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check types and build from the committed tree
+        run: |
+          python -m pip install build==1.6.1 setuptools==84.2.1 wheel==0.48.0 mypy==2.4.1 twine==7.0.0
+          python -m mypy --python-version 3.12 src scripts
+          python -I scripts/build_release.py --no-isolation --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG"
+          python -m twine check --strict dist/*.whl dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: dist
+      - name: Verify checksums, install offline and test the shared wheel
+        run: python -I scripts/verify_release.py
+
+  release:
+    needs: [build, check]
+    if: github.event_name == 'workflow_dispatch' && needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: github-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: dist
+      - name: Release the verified files with the current changelog entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+        run: |
+          set -eo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          flags=()
+          case "$CHANNEL" in
+            Beta) flags=(--prerelease --latest=false) ;;
+            Stable) ;;
+            *) exit 1 ;;
+          esac
+          unzip -p dist/*-source.zip '*/CHANGELOG.md' | awk '/^## / { section++ } section == 1' > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --notes-file notes.md "${flags[@]}"
+
+  publish:
+    needs: release
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: candidate
+      - name: Select verified Python distributions
+        run: |
+          (cd candidate && sha256sum --check SHA256SUMS.txt)
+          mkdir dist
+          cp candidate/*.whl candidate/*.tar.gz dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

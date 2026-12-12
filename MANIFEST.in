@@ -1,0 +1,5 @@
+include README.md README.zh-CN.md PYPI.md
+include CHANGELOG.md CONTRIBUTING.md SECURITY.md RELEASING.md
+include docs/*.md docs/*.svg
+include examples/*.py
+include scripts/*.py

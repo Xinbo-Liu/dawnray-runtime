@@ -1,0 +1,27 @@
+name: Bug report
+description: Describe a difference between expected and observed behavior.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic data for the reproduction. SECURITY.md describes the private reporting channel.
+  - type: input
+    id: environment
+    attributes:
+      label: Package version, Python version and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest input or command sequence that reproduces the behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+      description: For recovery issues, include the interruption point, policy and attempt count.
+    validations:
+      required: true

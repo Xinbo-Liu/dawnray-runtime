@@ -1,0 +1,17 @@
+name: Feature request
+description: Describe a capability that would improve your workflow.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Describe the use case with synthetic inputs.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What behavior would help?
+      description: Include the expected result and any relevant recovery behavior.
+    validations:
+      required: true
