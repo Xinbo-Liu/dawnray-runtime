@@ -1,183 +1,133 @@
 name: Verify runtime
+run-name: Dawnray 0.1.0b2 · PyPI
+
+# Publish the original GitHub release files without rebuilding or modifying the release.
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: Leave blank to verify only. Repeat the protected tag to create a GitHub release.
-        required: false
+        description: Leave blank to verify only. Enter v0.1.0b2 for publication.
         type: string
+        required: false
       publish_pypi:
-        description: Also submit the same distributions to the PyPI approval step after the GitHub release.
+        description: Submit the runtime for PyPI approval.
         type: boolean
         default: false
       publish_langchain:
-        description: After publishing the runtime, also request approval to publish the matching LangChain adapter.
+        description: Submit the adapter after the runtime is published.
         type: boolean
         default: false
-permissions:
-  contents: read
+
+permissions: {}
+concurrency:
+  group: pypi-0.1.0b2
+  cancel-in-progress: false
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' && github.event.repository.owner.type == 'User' && vars.PUBLIC_REPOSITORY == github.repository && github.repository || '' }}
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-    outputs:
-      channel: ${{ steps.plan.outputs.channel }}
-      publish: ${{ steps.plan.outputs.publish }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: Check version, documentation and release destination
-        id: plan
-        env:
-          CONFIRM_TAG: ${{ inputs.publish_tag }}
-          PYPI: ${{ inputs.publish_pypi }}
-          ADAPTER: ${{ inputs.publish_langchain }}
-          PROTECTED: ${{ github.ref_protected }}
-        run: |
-          channel=$(python -I scripts/build_release.py --check-only --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG")
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-          if [[ "$ADAPTER" == true && "$PYPI" != true ]]; then
-            echo "::error::Publishing the LangChain adapter also requires publishing the runtime."
-            exit 1
-          fi
-          if [[ -n "$CONFIRM_TAG" || "$PYPI" == true ]]; then
-            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -z "$PUBLIC_REPO" || "$PROTECTED" != true ||
-                  -z "$RELEASE_TAG" || "$CONFIRM_TAG" != "$RELEASE_TAG" ]]; then
-              echo "::error::Select a protected tag in the configured personal public repository and repeat its exact name."
-              exit 1
-            fi
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Check types and build from the committed tree
-        run: |
-          python -m pip install build==1.6.1 setuptools==84.2.1 wheel==0.48.0 mypy==2.4.1 twine==7.0.0
-          python -m mypy --python-version 3.12 src scripts
-          python -I scripts/build_release.py --no-isolation --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG" --adapter-dir "$RUNNER_TEMP/adapter"
-          python -m twine check --strict dist/*.whl dist/*.tar.gz
-          python -m twine check --strict "$RUNNER_TEMP"/adapter/*.whl "$RUNNER_TEMP"/adapter/*.tar.gz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-candidate
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: langchain-candidate
-          path: ${{ runner.temp }}/adapter/
-          if-no-files-found: error
-          retention-days: 14
-
-  check:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-candidate
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: langchain-candidate
-          path: adapter
-      - name: Verify both packages, run the core offline and recover a graph across processes
-        run: python -I scripts/verify_release.py --adapter-dir adapter
-
-  release:
-    needs: [build, check]
-    if: github.event_name == 'workflow_dispatch' && needs.build.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    environment: github-release
     permissions:
-      contents: write
+      contents: read
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-candidate
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: langchain-candidate
-          path: adapter
-      - name: Release the verified files with the current changelog entry
+      - name: Check release identity and explicit publication choices
         env:
           GH_TOKEN: ${{ github.token }}
-          CHANNEL: ${{ needs.build.outputs.channel }}
+          PROTECTED: ${{ github.ref_protected }}
+          TARGET: ${{ inputs.publish_tag }}
+          CORE: ${{ inputs.publish_pypi }}
+          ADAPTER: ${{ inputs.publish_langchain }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPOSITORY }}
         run: |
-          set -eo pipefail
-          (cd dist && sha256sum --check SHA256SUMS.txt)
-          (cd adapter && sha256sum --check LANGCHAIN-SHA256SUMS.txt)
-          flags=()
-          case "$CHANNEL" in
-            Beta) flags=(--prerelease --latest=false) ;;
-            Stable) ;;
-            *) exit 1 ;;
-          esac
-          unzip -p dist/*-source.zip '*/CHANGELOG.md' | awk '/^## / { section++ } section == 1' > notes.md
-          test -s notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* adapter/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --notes-file notes.md "${flags[@]}"
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = Xinbo-Liu/dawnray-runtime
+          test "$GITHUB_REPOSITORY_ID" = 1494244165
+          test "$PUBLIC_REPO" = "$GITHUB_REPOSITORY"
+          test "$GITHUB_REF" = refs/tags/pypi/v0.1.0b2
+          test "$PROTECTED" = true
+          if [[ "$CORE" == true ]]; then
+            test "$TARGET" = v0.1.0b2
+          else
+            test -z "$TARGET"
+            test "$ADAPTER" = false
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.0b2" |
+            jq -e '.object.type == "commit" and .object.sha == "f1b684609d549fdc1240ca6089bfce799b1641fa"'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.1.0b2" |
+            jq -e '.id == 480578423 and .tag_name == "v0.1.0b2" and .prerelease and (.draft | not)'
+      - name: Download and verify the original release distributions
+        run: |
+          set -euo pipefail
+          mkdir runtime adapter
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1.0b2"
+          while read -r hash path; do
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' \
+              "$base/${path##*/}" --output "$path"
+            printf '%s  %s\n' "$hash" "$path" | sha256sum --strict --check -
+          done <<'SUMS'
+          d8dc708934c430347f826fac73610165ce99d24cb8e79ba55454d9d755fd8578  runtime/dawnray_runtime-0.1.0b2-py3-none-any.whl
+          63df09077335918ee657de24cb47d691e0dc229c8aa7561b8dfc6743ae11b744  runtime/dawnray_runtime-0.1.0b2.tar.gz
+          34b0776942aba4d47ead8c74a265b84cc8bde388ed0ac1a925d696f885f61705  adapter/langchain_dawnray-0.1.0b2-py3-none-any.whl
+          51eaf92f036487241cab690a29670eb09a34142f4ae3a8d7e5ce9fd4a6638c28  adapter/langchain_dawnray-0.1.0b2.tar.gz
+          SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-distributions
+          path: runtime/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: langchain-distributions
+          path: adapter/
+          if-no-files-found: error
 
   publish:
-    needs: release
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
+    needs: verify
+    if: inputs.publish_pypi && inputs.publish_tag == 'v0.1.0b2'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-candidate
+          name: runtime-distributions
           path: candidate
-      - name: Select verified Python distributions
+      - name: Select the two verified runtime distributions
         run: |
-          (cd candidate && sha256sum --check SHA256SUMS.txt)
+          set -euo pipefail
           mkdir dist
-          cp candidate/*.whl candidate/*.tar.gz dist/
+          cd candidate
+          sha256sum --strict --check - <<'SUMS'
+          d8dc708934c430347f826fac73610165ce99d24cb8e79ba55454d9d755fd8578  dawnray_runtime-0.1.0b2-py3-none-any.whl
+          63df09077335918ee657de24cb47d691e0dc229c8aa7561b8dfc6743ae11b744  dawnray_runtime-0.1.0b2.tar.gz
+          SUMS
+          cp dawnray_runtime-0.1.0b2-py3-none-any.whl dawnray_runtime-0.1.0b2.tar.gz ../dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   publish_langchain:
     needs: publish
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_langchain
+    if: inputs.publish_langchain && inputs.publish_tag == 'v0.1.0b2'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: langchain-candidate
-          path: adapter
-      - name: Select the verified adapter distributions
+          name: langchain-distributions
+          path: candidate
+      - name: Select the two verified adapter distributions
         run: |
-          (cd adapter && sha256sum --check LANGCHAIN-SHA256SUMS.txt)
+          set -euo pipefail
           mkdir dist
-          cp adapter/langchain_dawnray-*.whl adapter/langchain_dawnray-*.tar.gz dist/
+          cd candidate
+          sha256sum --strict --check - <<'SUMS'
+          34b0776942aba4d47ead8c74a265b84cc8bde388ed0ac1a925d696f885f61705  langchain_dawnray-0.1.0b2-py3-none-any.whl
+          51eaf92f036487241cab690a29670eb09a34142f4ae3a8d7e5ce9fd4a6638c28  langchain_dawnray-0.1.0b2.tar.gz
+          SUMS
+          cp langchain_dawnray-0.1.0b2-py3-none-any.whl langchain_dawnray-0.1.0b2.tar.gz ../dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
