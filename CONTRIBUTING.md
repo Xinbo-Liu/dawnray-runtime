@@ -20,4 +20,8 @@ python examples/06_idempotent_retry.py
 - Keep the [English](README.md) and [Chinese](README.zh-CN.md) READMEs, both integration guides, the [package description](PYPI.md) and the [changelog](CHANGELOG.md) consistent with changes to the API or runtime behavior.
 - The runtime uses the standard library. Type checking and packaging tools run in the development environment.
 
-CI checks types, builds a single wheel and installs it offline on Linux, Windows and macOS. Each system runs the tests, source examples and documentation snippets. The [release guide](RELEASING.md) describes the same checks for a local build.
+CI builds the core and adapter from one Git tree. Linux, Windows and macOS verify the same files. Each system checks the core offline, including the restart scenarios, examples and documentation snippets, then installs the adapter and runs framework tests and a cross-process graph. The [release guide](RELEASING.md) describes the same checks for a local build.
+
+## Integration feedback
+
+The [roadmap](docs/roadmap.md) lists the practical questions behind each trial. Use the Integration feedback form for setup friction or a redacted example. Use the bug form for a specific regression. If you contribute an adapter, include one replay against a provider that can record a write before losing the reply. For the optional LangChain package, follow its [installation instructions](integrations/langchain/README.md) and run `python -m unittest discover -s integrations/langchain/tests`.

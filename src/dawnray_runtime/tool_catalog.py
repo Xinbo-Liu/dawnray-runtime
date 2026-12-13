@@ -196,10 +196,11 @@ class ToolCatalogPort(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class ToolBinding[Context, Call, Result]:
-    """将登记身份绑定到当前执行上下文的处理器，不把服务实例写入定义或快照。"""
+    """绑定处理器及可选的当前输入校验。两者都属于本次执行上下文，不进入快照。"""
 
     tool_ref: str
     execute: Callable[[Context, Call], Awaitable[Result]]
+    validate: Callable[[], None] | None = None
 
 
 def validate_tool_bindings(declared_references: Iterable[str], references: Iterable[str]) -> None:

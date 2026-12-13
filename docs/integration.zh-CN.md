@@ -108,7 +108,7 @@ print(json.loads(state.job(state.root_ref).outcome_json)["answer"])
 
 上面的 [MemoryJournal](../src/dawnray_runtime/local.py) 将进度保存在进程内存里，进程退出时这份记录也会消失。要让新进程接手任务，可以把日志接到应用已有的持久存储上。
 
-Dawnray 用一份快照保存任务当前的状态，包括消息、工具调用和已用额度。应用接收任务时先保存初始快照。之后，每当执行进度发生变化，Dawnray 都会调用 `journal.save(snapshot, event)`。
+Dawnray 用一份快照保存任务当前的状态，包括消息、工具调用和已用额度。应用接收任务时先保存初始快照。之后，日志须拒绝已失效的前态，同一实例也不能用旧快照覆盖新尝试。过期任务不得通过核实重启。执行进度变化时，Dawnray 会调用 `journal.save(snapshot, event, expected=previous)`。
 
 在 `save` 中，用 `dumps_snapshot(snapshot)` 将快照编码成 JSON，把它与本次事件一起提交，等提交成功后再返回。如果多个进程共用日志，在同一事务中检查当前进程的写入权和快照版本。
 
@@ -149,6 +149,27 @@ Dawnray 会核对两件事。第一，模型提出请求时，这项操作是否
 
 保存期间发生取消时，调用方也会收到 `asyncio.CancelledError`。此时已经发出的外部请求仍可能生效。
 
+### 核实未确认的写入
+
+回查外部结果和等待日志提交共用原任务的截止时间。若等待超时，先等原写入结束，再加载最新快照。此时回执可能已经保存。
+
+使用 [SQLite 日志](sqlite.md#单机持久化) 时，等原执行者停止后再用新实例加载最新快照。任务因 `tool_result_unknown` 阻塞时，将决定绑定到对应的 `attempt_ref`。由可信服务根据 `record.reference` 回查。已生效时返回原始 `ToolResult`，不确定时返回 `None`。只有确认之前的请求均未生效且不会迟到生效，才返回 `NotApplied()`。暂时搜索不到记录不足以证明未执行。核实前后都会复核权限。
+
+```python
+from dawnray_runtime.reconciliation import NotApplied, reconcile_call
+
+
+async def settle(state, job_ref, attempt_ref, verify, journal, authorization):
+    return await reconcile_call(
+        state, job_ref=job_ref, attempt_ref=attempt_ref,
+        verify=verify, journal=journal, authorization=authorization,
+    )
+```
+
+核实函数由应用提供。先用执行标识核对服务记录，再按原工具的规则重建完整的 `ToolResult`。保留任务终态、结果、阻塞原因或答复上下文。服务响应只提供业务事实，任务状态由应用决定。原工具要求结束任务、等待输入或暂停时，恢复也会在同一处停止。拒绝回执不能证明写入成功。
+
+在同一个日志实例上把返回的快照交给新引擎。模型任务恢复时仍需提供模型，即使当前工具已经返回结果。确认未执行时，仅允许在原权限和预算约束下再尝试一次。再次中断必须重新核实。父任务已关闭的子任务不能重启。
+
 ## 适配器接口
 
 | 接口                                                                  | 接口行为                                             |
@@ -176,19 +197,22 @@ Dawnray 会核对两件事。第一，模型提出请求时，这项操作是否
 ### 任务并发与结束条件
 
 - 一个引擎同时运行一个 `run()`。父子任务共享截止时间和调用次数。`delegation_depth` 控制委派深度，`active_children` 控制整棵任务树同时运行的子任务数。调用外部服务时，可用 [remaining_execution_seconds](../src/dawnray_runtime/execution_budget.py) 设置超时上限。
-- 引擎在 `model_started` 和 `tool_started` 时计入一次尝试。如果保存期间可用工具发生变化，引擎会重新构建请求，已经登记的尝试仍然计数。模型完成本轮回答后，后台任务继承的正文和观测回调随之失效。
+- 引擎在 `model_started` 时计入一次模型尝试。如果保存期间可用工具发生变化，引擎会重新构建请求，已登记的尝试仍然计数。模型完成本轮回答后，后台任务继承的正文和观测回调随之失效。
+- 引擎先核对计划中的操作和参数。工具不可用、参数无效或目录校验失败时，宿主返回标有 `rejected=True` 的 `ToolResult`。引擎在 `tool_rejected` 中一次保存拒绝回执并扣除一份工具额度，无需创建执行标识。若重试被拒绝，之前结果未知的调用仍需核实。
+- 通过校验后，`tool_started` 登记一次尝试并扣除一份额度。引擎随即复核权限和工具绑定。若保存期间发生变化，本次调用可能停止派发，额度只计一次。
 - 工具可以返回 `completed`、`waiting_input` 或 `blocked`。引擎在 `tool_completed` 时一起保存任务状态和工具结果，同一轮后续工具保持未执行。`blocked` 允许空正文。
 - `finalize` 可以返回非空的修改建议并省略终态，让模型修订回答。如果返回终态，引擎记录 `job_finished`。当快照中只有回答时，恢复后可能再次校验同一份回答。终态已经保存时，引擎直接返回已有结果。
 
 ## 代码审查示例
 
-这六个脚本都可以离线运行。评论只保存在模拟服务中。最后一个脚本还展示了当服务能按执行标识去重时，重试如何取回原来的评论编号。
+示例可离线运行，评论只保存在模拟服务中。可以对比按执行标识去重与进程退出后回查服务的两种做法。
 
 | 主题           | 源码                                                                                                                  |
 |----------------|-----------------------------------------------------------------------------------------------------------------------|
 | 模型与工具     | [提取 PR 标题](../examples/01_basic_agent.py) · [读取测试结果](../examples/02_tool_calling.py)                        |
 | 执行恢复       | [中断后继续读取 CI 检查](../examples/03_crash_recovery.py) · [回复丢失后核对评论](../examples/06_idempotent_retry.py) |
 | 任务树与上下文 | [汇总测试分片](../examples/04_multi_agent.py) · [回读静态检查日志末尾](../examples/05_context_management.py)          |
+| 外部写入       | [三组故障恢复对照](experiment.md#评论已发出但回执丢失) · [运行实验](../examples/07_lost_reply.py)                     |
 
 [共用的检查数据与工具定义](../examples/_review.py) · [运行辅助函数](../examples/_support.py)
 

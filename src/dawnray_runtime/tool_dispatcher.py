@@ -1,8 +1,9 @@
 """根据模型轮次登记工具调用，复核当前操作权限并校验参数后派发。"""
 
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
 
 from dawnray_runtime.errors import ModelResponseInvalid
+from dawnray_runtime.execution_ports import RuntimeToolsPort
 from dawnray_runtime.native_model import (
     ModelRequest,
     StructuredModelRequest,
@@ -14,11 +15,20 @@ from dawnray_runtime.tool_catalog import (
     ToolArgumentIssue,
     ToolBinding,
     ToolCatalogError,
-    ToolCatalogPort,
     ToolSpec,
     validate_tool_bindings,
 )
-from dawnray_runtime.tool_specs import AGENT_TOOL_SPECS
+from dawnray_runtime.tool_specs import _CONTEXT, _DELEGATE, _READ, _WAIT
+
+type Binding = ToolBinding[RuntimeJob, ToolCall, ToolResult]
+type Rejection = ToolCatalogError | tuple[ToolArgumentIssue, ...] | None
+
+_ARGUMENT_ERRORS = {
+    _DELEGATE.tool_ref: "委派参数或深度不符合允许范围。",
+    _READ.tool_ref: "该子任务引用不属于当前任务。",
+    _WAIT.tool_ref: "该子任务引用不属于当前任务。",
+    _CONTEXT.tool_ref: "上下文索引或分页参数不符合当前范围。",
+}
 
 
 def plan_calls(job: RuntimeJob, request: ModelRequest, calls: tuple[ToolCall, ...],
@@ -43,66 +53,70 @@ def plan_calls(job: RuntimeJob, request: ModelRequest, calls: tuple[ToolCall, ..
     return tuple(records)
 
 
-class RetryNotDispatched(Exception):
-    """重试未能进入处理器。原尝试的结果仍然未知。"""
-
-
 class ToolDispatcher:
     """使用宿主提供的编译目录和任务绑定，校验调用后派发。"""
 
-    def __init__(self, catalog: ToolCatalogPort,
-                 bindings: Iterable[ToolBinding[RuntimeJob, ToolCall, ToolResult]], *,
-                 select: Callable[[RuntimeJob, CallRecord], Awaitable[ToolSpec | None]],
-                 invalid_arguments: Callable[[RuntimeJob, ToolCall, tuple[ToolArgumentIssue, ...]], ToolResult],
-                 unavailable_call: Callable[[RuntimeJob, ToolCall], ToolResult],
-                 catalog_unavailable: Callable[[RuntimeJob, ToolCall, ToolCatalogError], ToolResult],
-                 ) -> None:
+    def __init__(self, tools: RuntimeToolsPort, builtins: Iterable[Binding]) -> None:
         """目录与处理器必须完全对应，避免自动覆盖或隐式回退到未登记实现。"""
-        self.catalog, self.invalid_arguments, self.catalog_unavailable = catalog, invalid_arguments, catalog_unavailable
-        self.select, self.unavailable_call = select, unavailable_call
-        bound = tuple(bindings)
-        validate_tool_bindings((spec.tool_ref for spec in catalog.specs), (binding.tool_ref for binding in bound))
+        self.tools, self.catalog = tools, tools.catalog
+        bindings = tools.bindings
+        bound = (*builtins, *bindings)
+        validate_tool_bindings((spec.tool_ref for spec in self.catalog.specs), (binding.tool_ref for binding in bound))
         self._bindings = {binding.tool_ref: binding for binding in bound}
+        self._host_specs = {binding.tool_ref: self.catalog.get(binding.tool_ref) for binding in bindings}
 
-    def _reject(self, job: RuntimeJob, record: CallRecord,
-                issue: ToolCatalogError | tuple[ToolArgumentIssue, ...] | None = None) -> ToolResult:
-        """仅首次派发前的拒绝可形成回执。重试不能据此认定原尝试未生效。"""
-        if record.attempts > 1:
-            raise RetryNotDispatched
-        call = record.call
+    def host_definitions(self, job: RuntimeJob) -> list[ToolSpec]:
+        """只开放宿主当前授予、原目录已登记且可在本层执行的操作。"""
+        selected = []
+        for offered in self.tools.definitions(job):
+            registered = self._host_specs.get(offered.tool_ref)
+            if registered is None:
+                continue
+            scoped = registered.select(offered, child=job.parent_ref is not None)
+            if scoped is not None:
+                selected.append(scoped)
+        return selected
+
+    def reject(self, job: RuntimeJob, call: ToolCall, issue: Rejection) -> ToolResult:
+        """将准入失败翻译为当前任务可读的拒绝回执。"""
         if isinstance(issue, ToolCatalogError):
-            if any(spec.tool_ref == call.tool_ref for spec in AGENT_TOOL_SPECS):
+            if call.tool_ref in _ARGUMENT_ERRORS:
                 return ToolResult("当前编排工具无法完成校验，请使用其他可用工具。", rejected=True)
-            return self.catalog_unavailable(job, call, issue)
+            return self.tools.catalog_unavailable(job, call, issue)
         if issue:
-            return self.invalid_arguments(job, call, issue)
-        return self.unavailable_call(job, call)
+            if call.tool_ref in _ARGUMENT_ERRORS:
+                return ToolResult(_ARGUMENT_ERRORS[call.tool_ref], rejected=True)
+            return self.tools.invalid_arguments(job, call, issue)
+        return self.tools.unavailable_call(job, call)
 
-    async def execute(self, job: RuntimeJob, record: CallRecord) -> ToolResult:
-        """先核对原计划与当前授权，再验证参数。异步校验结束后再次核权。"""
+    def resolve(self, record: CallRecord, selected: ToolSpec | None) -> Binding | ToolCatalogError | None:
+        """登记前和派发前都只接受原计划绑定的操作。"""
         call = record.call
-        selected = await self.select(job, record)
         binding = self._bindings.get(call.tool_ref)
-        if binding is None or selected is None:
-            return self._reject(job, record)
+        if binding is None or selected is None or record.operation_id is None:
+            return None
         try:
             spec = self.catalog.get(call.tool_ref)
         except ToolCatalogError as error:
-            return self._reject(job, record, error)
+            return error
         operation = spec.selected_operation(read_json_object(call.arguments_json))
-        if operation is not None and (
-            operation.operation_id != record.operation_id or operation not in selected.operations
-        ):
-            return self._reject(job, record)
-        validation: tuple[ToolArgumentIssue, ...] | ToolCatalogError
+        if operation is None or operation.operation_id != record.operation_id or operation not in selected.operations:
+            return None
+        return binding
+
+    async def prepare(self, record: CallRecord, selected: ToolSpec | None) -> Binding | Rejection:
+        """每次准备派发都校验当前输入。宿主校验异常直接返回给调用方，保留原计划。"""
+        if selected is None:
+            return None
         try:
-            validation = await self.catalog.argument_issues(call.tool_ref, call.arguments_json)
+            issues = await self.catalog.argument_issues(record.call.tool_ref, record.call.arguments_json)
         except ToolCatalogError as error:
-            validation = error
-        if await self.select(job, record) != selected:
-            return self._reject(job, record)
-        if isinstance(validation, ToolCatalogError) or validation:
-            return self._reject(job, record, validation)
-        if operation is None:
-            return self._reject(job, record)
-        return await binding.execute(job, call)
+            return error
+        if issues:
+            return issues
+        binding = self.resolve(record, selected)
+        if not isinstance(binding, ToolBinding):
+            return binding
+        if binding.validate is not None:
+            binding.validate()
+        return binding

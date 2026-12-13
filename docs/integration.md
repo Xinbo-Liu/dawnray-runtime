@@ -108,9 +108,9 @@ The program prints `tests: 128 passed`, the test result in the local data. `Allo
 
 [MemoryJournal](../src/dawnray_runtime/local.py) stores progress in memory. Its contents disappear when the process exits. For another worker to pick up the task, connect the journal to persistent storage.
 
-A snapshot captures the current state of a task, including messages, tool calls and usage counters. Save the initial snapshot when the application accepts a job. The engine then calls `journal.save(snapshot, event)` as the job progresses.
+A snapshot captures the current state of a task, including messages, tool calls and usage counters. Save the initial snapshot when the application accepts a job. The engine then calls `journal.save(snapshot, event, expected=previous)` as the job progresses.
 
-Inside `save`, encode the snapshot as JSON with `dumps_snapshot(snapshot)`. Commit it with the event in one transaction and return when the commit succeeds. If several workers share the journal, check writer ownership and snapshot version in that same transaction.
+Reject a stale `expected` snapshot, including reuse of one journal after a later attempt. Expired jobs cannot be reopened by reconciliation. Inside `save`, encode the snapshot as JSON with `dumps_snapshot(snapshot)`. Commit it with the event in one transaction and return when the commit succeeds. If several workers share the journal, check writer ownership and snapshot version in that same transaction.
 
 ### Load progress
 
@@ -149,6 +149,27 @@ If a child is independently cancelled before it starts or while it runs, `run()`
 
 Cancellation during a save also raises `asyncio.CancelledError`. Requests already sent to external services can still take effect.
 
+### Reconcile an unconfirmed write
+
+Verification and the wait for the journal commit share the original deadline. If that wait times out, let the writer finish and reload the latest snapshot. A receipt may already be saved.
+
+For [SQLite](sqlite.md), load the latest state with a fresh journal after the previous worker stops. If a job is blocked with `tool_result_unknown`, bind the decision to its exact `attempt_ref`. Use the trusted service to check `record.reference`. Return the original `ToolResult` for a confirmed effect, `None` for uncertainty or `NotApplied()` **only** when the service guarantees that no outstanding attempt can take effect. A missing search result alone is insufficient. The application checks authority before and after verification.
+
+```python
+from dawnray_runtime.reconciliation import NotApplied, reconcile_call
+
+
+async def settle(state, job_ref, attempt_ref, verify, journal, authorization):
+    return await reconcile_call(
+        state, job_ref=job_ref, attempt_ref=attempt_ref,
+        verify=verify, journal=journal, authorization=authorization,
+    )
+```
+
+The trusted application matches the service record to the execution reference, then reconstructs the full `ToolResult` using the original tool's rules. Preserve the outcome, result, blocking reason or response context. Use provider data as evidence and keep control of task state in the application. A terminal receipt stops the batch at the same point as in the original run. A rejection cannot confirm a write.
+
+Pass the returned snapshot and the same journal to a new engine. Model-driven tasks still require their model after tool receipts have been saved. Confirmed absence allows one attempt under the existing permissions and limits. A new interruption needs fresh evidence. A closed parent cannot restart a child.
+
 ## Adapter interfaces
 
 | Interface                                                             | Adapter behavior                                                                                 |
@@ -176,19 +197,22 @@ Set `ModelRequestContext.response_schema_json` once the model has retrieved the 
 ### Concurrency and completion
 
 - Each engine runs one `run()` at a time. Parent and child jobs share the deadline and call limits. Use `delegation_depth` for maximum depth and `active_children` for concurrent children across the tree. Cap external timeouts with [remaining_execution_seconds](../src/dawnray_runtime/execution_budget.py).
-- The engine counts attempts at `model_started` and `tool_started`. If the available tools change during a save, the engine rebuilds the request. The attempt still counts. Content and observation callbacks inherited by background tasks expire at the end of the model turn.
+- A model attempt counts at `model_started`. If the available tools change during that save, the engine rebuilds the request. The attempt still counts. Content and observation callbacks inherited by background tasks expire at the end of the model turn.
+- The engine checks the planned operation and arguments before `tool_started`. For an unavailable tool, invalid arguments or a catalog error, return a `ToolResult` with `rejected=True`. The engine saves `tool_rejected` and charges one unit without creating an execution ID. A rejected retry leaves any earlier uncertain result open for verification.
+- At `tool_started` the engine records an attempt and charges one unit. It then rechecks access and the tool binding before entering the handler. A change during that save can prevent dispatch. The attempt still counts once.
 - A tool can return `completed`, `waiting_input` or `blocked`. The engine saves the status and result together at `tool_completed`. Later calls in the same turn stay pending. A blocked result can have empty text.
 - To request a revision, `finalize` returns nonempty feedback without an outcome. A terminal outcome produces `job_finished`. If the journal saved only the answer, the engine may validate that answer again during recovery. When the journal has a terminal state, the engine returns it directly.
 
 ## Code review examples
 
-All six scripts run offline. Comments stay in a simulated service. The last script shows how a service that deduplicates by execution ID can return the original comment ID on retry.
+These examples run offline. The comment service is simulated. Compare service-side deduplication with a read-only lookup after a worker exits.
 
 | Topic                 | Source                                                                                                                                         |
 |-----------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | Models and tools      | [Extract the PR title](../examples/01_basic_agent.py) · [Read the test result](../examples/02_tool_calling.py)                                 |
 | Recovery              | [Resume interrupted CI reads](../examples/03_crash_recovery.py) · [Check for a comment after a lost reply](../examples/06_idempotent_retry.py) |
 | Job trees and context | [Combine test shards](../examples/04_multi_agent.py) · [Retrieve the end of a lint log](../examples/05_context_management.py)                  |
+| External writes       | [Compare three recovery strategies](experiment.md) · [Run the experiment](../examples/07_lost_reply.py)                                        |
 
 [Shared CI data and tool definitions](../examples/_review.py) · [Script helpers](../examples/_support.py)
 

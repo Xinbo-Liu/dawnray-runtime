@@ -45,6 +45,16 @@ def check_release_docs(root: Path, channel: str) -> None:
         raise ValueError(f"CHANGELOG.md must start with {expected}")
 
 
+def check_adapter_version(root: Path, version: str) -> None:
+    """候选源树中的两个发行包及适配包的精确依赖必须指向同一版本。"""
+    config = root / "integrations/langchain/pyproject.toml"
+    adapter = tomllib.loads(config.read_text(encoding="utf-8"))["project"]
+    pins = [d for d in adapter["dependencies"] if re.match(r"(?i)^dawnray[-_.]runtime\b", d.strip())]
+    if (adapter["name"] != "langchain-dawnray" or adapter["version"] != version
+            or pins != [f"dawnray-runtime=={version}"]):
+        raise ValueError("adapter version and exact runtime dependency must match the release")
+
+
 def project_links(repository: str, name: str, tag: str) -> str:
     """公开发行包指向已核对的版本标签。未打标签时使用主分支，私有构建省略项目地址。"""
     if not repository:
@@ -60,12 +70,33 @@ def project_links(repository: str, name: str, tag: str) -> str:
     )
 
 
+def build_packages(checkout: Path, dist: Path, *, isolated: bool, source: Path | None = None) -> None:
+    """从同一提交导出的目录构建，独立校验清单可并列作为 GitHub 附件。"""
+    dist.mkdir(exist_ok=True)
+    if any(dist.iterdir()):
+        raise ValueError(f"build output must be empty: {dist.name}")
+    paths = []
+    if source is not None:
+        paths.append(Path(shutil.copyfile(source, dist / source.name)))
+    command = [sys.executable, "-I", "-m", "build", "--outdir", str(dist)]
+    if not isolated:
+        command.append("--no-isolation")
+    subprocess.run(command, cwd=checkout, check=True)
+    wheel, = dist.glob("*-py3-none-any.whl")
+    sdist, = dist.glob("*.tar.gz")
+    lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in (*paths, sdist, wheel)]
+    manifest = "SHA256SUMS.txt" if source is not None else "LANGCHAIN-SHA256SUMS.txt"
+    (dist / manifest).write_text("".join(lines), encoding="ascii", newline="\n")
+    print("".join(lines), end="")
+
+
 def main() -> None:
     """按版本核对标签，构建时只修改导出副本。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", default="", help="Confirmed public OWNER/REPOSITORY")
     parser.add_argument("--tag", default="", help="Require this tag to match the package version")
     parser.add_argument("--no-isolation", action="store_true", help="Use preinstalled build tools")
+    parser.add_argument("--adapter-dir", type=Path, help="Also build the adapter in this empty directory")
     parser.add_argument("--check-only", action="store_true", help="Check HEAD and print the release channel without building")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -90,32 +121,19 @@ def main() -> None:
         checkout = Path(directory) / prefix
         try:
             check_release_docs(checkout, channel)
+            check_adapter_version(checkout, version)
         except ValueError as error:
             parser.error(str(error))
         if args.check_only:
             print(channel)
             return
-        dist.mkdir(exist_ok=True)
-        if any(dist.iterdir()):
-            parser.error("dist must be empty before building")
-        source = dist / archive_path.name
-        shutil.copyfile(archive_path, source)
         if links:
             with (checkout / "pyproject.toml").open("a", encoding="utf-8", newline="\n") as config:
                 config.write(links)
-        command = [sys.executable, "-I", "-m", "build", "--outdir", str(dist)]
-        if args.no_isolation:
-            command.append("--no-isolation")
-        subprocess.run(command, cwd=checkout, check=True)
-    # build 默认先创建 sdist，再从 sdist 构建 wheel。
-    wheel, = dist.glob("*-py3-none-any.whl")
-    sdist, = dist.glob("*.tar.gz")
-    lines = []
-    for path in (source, sdist, wheel):
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        lines.append(f"{digest}  {path.name}\n")
-    (dist / "SHA256SUMS.txt").write_text("".join(lines), encoding="ascii", newline="\n")
-    print("".join(lines), end="")
+        build_packages(checkout, dist, isolated=not args.no_isolation, source=archive_path)
+        if args.adapter_dir:
+            build_packages(checkout / "integrations/langchain", args.adapter_dir.resolve(),
+                           isolated=not args.no_isolation)
 
 
 if __name__ == "__main__":

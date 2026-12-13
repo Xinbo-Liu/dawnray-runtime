@@ -76,7 +76,9 @@ class Journal:
         self.interrupt_after = interrupt_after
         self.events: list[RuntimeEvent] = []
 
-    async def save(self, value: RuntimeSnapshot, event: RuntimeEvent) -> None:
+    async def save(self, value: RuntimeSnapshot, event: RuntimeEvent, *, expected=None) -> None:
+        if self.value != expected:
+            raise RuntimeExecutionInterrupted("journal_stale_writer")
         self.value = loads_snapshot(dumps_snapshot(value))
         self.events.append(event)
         if event.kind == self.interrupt_after:
@@ -137,6 +139,14 @@ def engine(journal: Journal, model: Model, tools: Tools) -> RuntimeEngine:
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_only_bound_operations_can_start_or_succeed(self) -> None:
+        """无操作的计划可等待或拒绝，不能成为未决尝试或成功回执。"""
+        record = CallRecord(call("bad", "missing"))
+        with self.assertRaisesRegex(ValueError, "runtime_call_attempts_invalid"):
+            replace(record, execution_ref="call_bad", attempts=1)
+        with self.assertRaisesRegex(ValueError, "runtime_call_not_started"):
+            replace(record, result=ToolResult("ok"))
+
     def test_status_requires_enum_before_snapshot_round_trip(self) -> None:
         """构造时即拒绝与枚举同值的字符串，避免内存执行和快照恢复采用不同状态。"""
         with self.assertRaises(ValueError):
@@ -165,6 +175,116 @@ class SnapshotTests(unittest.TestCase):
 
 
 class ExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejection_is_atomic_and_the_next_call_remains_pending(self) -> None:
+        """工具缺失、选择器和普通参数错误都在登记尝试前拒绝。恢复后只执行同批下一项。"""
+        review = define_tool(
+            tool_ref="review", description="检查", selector="action",
+            parameters={"type": "object", "required": ["action", "file"], "properties": {
+                "action": {"type": "string", "enum": ["read", "post"]}, "file": {"type": "string"}}},
+            operations=(ToolOperation("read"), ToolOperation("post")),
+        )
+        for request in (call("bad", "missing"), call("bad", "review", {"action": "other", "file": "a"}),
+                        call("bad", "review", {"action": "post"})):
+            with self.subTest(request=request):
+                journal = Journal(snapshot(), interrupt_after="tool_rejected")
+                tools = Tools(review, safe=False)
+                model = Model(lambda r: turn(request, call("next", "read"))
+                              if len(r.messages) == 1 else turn(answer="done"))
+                with self.assertRaises(asyncio.CancelledError):
+                    await engine(journal, model, tools).run()
+                rejected, pending = journal.value.jobs[0].calls
+                self.assertTrue(rejected.result.rejected)
+                self.assertEqual((rejected.execution_ref, rejected.attempts, rejected.unresolved), (None, 0, False))
+                self.assertEqual((pending.state, journal.value.tool_calls, tools.calls), ("pending", 1, []))
+                with self.assertRaisesRegex(ValueError, "runtime_budget_inconsistent"):
+                    replace(journal.value, tool_calls=0)
+                restored = await engine(journal, model, tools).run()
+                self.assertIs(restored.jobs[0].status, JobStatus.COMPLETED)
+                self.assertEqual((restored.tool_calls, tools.calls), (2, ["next"]))
+                self.assertEqual([e.call_ref for e in journal.events if e.kind == "tool_started"], ["next"])
+
+    async def test_new_tool_cannot_claim_a_previously_unbound_plan(self) -> None:
+        """恢复时即使同名工具已经上线，原计划也不能获得新的操作身份。"""
+        journal = Journal(snapshot(), interrupt_after="model_completed")
+        model = Model(lambda r: turn(call("old", "review")) if len(r.messages) == 1 else turn(answer="done"))
+        with self.assertRaises(asyncio.CancelledError):
+            await engine(journal, model, Tools()).run()
+        added = define_tool(tool_ref="review", description="检查", parameters={"type": "object"},
+                            operations=(ToolOperation("execute"),))
+        tools = Tools(added)
+        completed = await engine(journal, model, tools).run()
+        self.assertIs(completed.jobs[0].status, JobStatus.COMPLETED)
+        self.assertEqual(tools.calls, [])
+        self.assertEqual([e.kind for e in journal.events if e.kind.startswith("tool_")], ["tool_rejected"])
+
+    async def test_rejection_callback_cannot_supply_a_success_receipt(self) -> None:
+        """拒绝回调须明确标出拒绝，不能把未执行的操作保存为成功。"""
+        journal, tools = Journal(snapshot()), Tools()
+        tools.unavailable_result = ToolResult("ok")
+        model = Model(lambda r: turn(call("bad", "unknown")))
+        with self.assertRaisesRegex(ValueError, "tool_rejection_required"):
+            await engine(journal, model, tools).run()
+        self.assertEqual((journal.value.tool_calls, tools.calls), (0, []))
+        self.assertEqual(journal.value.jobs[0].calls[0].state, "pending")
+
+    async def test_authorization_interruption_before_dispatch_preserves_identity(self) -> None:
+        """原生授权端口拒绝时，重读快照可以区分未派发和派发后失去授权。"""
+        class Denied(RuntimeExecutionInterrupted):
+            """宿主业务授权中断。"""
+
+        class TrackedTools(Tools):
+            async def execute(self, job, request):
+                self.reference = job.record_for(request).reference
+                return await super().execute(job, request)
+
+        for after_entry in (False, True):
+            with self.subTest(after_entry=after_entry):
+                journal, tools = Journal(snapshot()), TrackedTools(safe=False)
+                model = Model(lambda r: turn(call("one", "read")) if len(r.messages) == 1 else turn(answer="ok"))
+
+                class Access:
+                    async def check(self, job):
+                        if job.calls and job.calls[0].unresolved and bool(tools.calls) == after_entry:
+                            raise Denied("access_denied")
+
+                with self.assertRaises(Denied):
+                    await RuntimeEngine(journal.value, model=model, tools=tools,
+                                        journal=journal, authorization=Access()).run()
+                saved = journal.value.jobs[0].calls[0]
+                self.assertEqual((saved.attempts, saved.unresolved), (1, after_entry))
+                self.assertEqual(tools.calls, ["one"] if after_entry else [])
+                resumed = await engine(journal, model, tools).run()
+                self.assertEqual(tools.calls, ["one"])
+                self.assertEqual(tools.reference, saved.reference)
+                if after_entry:
+                    self.assertEqual(resumed.jobs[0].reason, "tool_result_unknown")
+                else:
+                    self.assertIs(resumed.jobs[0].status, JobStatus.COMPLETED)
+                    self.assertIn("tool_completed", [event.kind for event in journal.events])
+                    self.assertEqual(resumed.tool_calls, 2)
+
+    async def test_failed_authorization_cannot_override_a_lost_journal_lease(self) -> None:
+        """登记未派发也要重新核对租约，写入失败时沿用最后一次确认的尝试。"""
+        class LostLease(Journal):
+            async def save(self, value, event, *, expected=None):
+                if event.kind == "tool_not_dispatched":
+                    raise RuntimeExecutionInterrupted("lease_lost")
+                await super().save(value, event, expected=expected)
+
+        class Access:
+            async def check(self, job):
+                if job.calls and job.calls[0].unresolved:
+                    raise RuntimeExecutionInterrupted("authorization_unavailable")
+
+        journal, tools = LostLease(snapshot()), Tools(safe=False)
+        model = Model(lambda r: turn(call("one", "read")))
+        with self.assertRaisesRegex(RuntimeExecutionInterrupted, "lease_lost"):
+            await RuntimeEngine(journal.value, model=model, tools=tools,
+                                journal=journal, authorization=Access()).run()
+        self.assertTrue(journal.value.jobs[0].calls[0].unresolved)
+        self.assertEqual((await engine(journal, model, tools).run()).jobs[0].reason, "tool_result_unknown")
+        self.assertFalse(tools.calls)
+
     async def test_structured_turn_keeps_its_contract_after_history_folding(self) -> None:
         """长历史不能重新开放工具。已经折叠的上下文在重启后仍按对象合同交付。"""
         class Structured(Tools):
@@ -243,10 +363,10 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_run_cannot_claim_the_same_pending_call(self) -> None:
         """登记派发期间的第二个运行者不能取得同一批次。"""
         class YieldingJournal(Journal):
-            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent) -> None:
+            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent, *, expected=None) -> None:
                 if event.kind == "tool_started":
                     await asyncio.sleep(0)
-                await super().save(value, event)
+                await super().save(value, event, expected=expected)
 
         tools = Tools(safe=False)
         model = Model(lambda request: turn(call("once", "read"))
@@ -367,10 +487,10 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                     await waiting.wait()
 
         class Interrupted(Journal):
-            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent) -> None:
+            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent, *, expected=None) -> None:
                 if event.kind == "model_started" and event.job_ref != value.root_ref:
                     raise asyncio.CancelledError("child_save")
-                await super().save(value, event)
+                await super().save(value, event, expected=expected)
 
         class Parent(Model):
             async def generate_turn(self, request: ModelRequest) -> ModelTurn:
@@ -395,8 +515,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfirmed_child_save_stops_root_without_rewriting_budget(self) -> None:
         """子任务保存后丢失确认，根任务应停止等待，不能用旧内存写回失败状态。"""
         class LostAck(Journal):
-            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent) -> None:
-                await super().save(value, event)
+            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent, *, expected=None) -> None:
+                await super().save(value, event, expected=expected)
                 if event.kind == "model_started" and event.job_ref != value.root_ref:
                     raise OSError("unconfirmed")
 
@@ -560,13 +680,13 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         class LostAck(Journal):
             fail_once = True
 
-            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent) -> None:
+            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent, *, expected=None) -> None:
                 if event.kind == "job_finished" and self.fail_once:
                     self.fail_once = False
                     if after_write:
-                        await super().save(value, event)
+                        await super().save(value, event, expected=expected)
                     raise OSError("unconfirmed")
-                await super().save(value, event)
+                await super().save(value, event, expected=expected)
 
         for after_write in (False, True):
             with self.subTest(after_write=after_write):
@@ -749,9 +869,9 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         receipts: list[str] = []
 
         class ChangingJournal(Journal):
-            async def save(self, value, event):
+            async def save(self, value, event, *, expected=None):
                 nonlocal revoked
-                await super().save(value, event)
+                await super().save(value, event, expected=expected)
                 if mode == "save" and event.kind == "tool_started" and sent:
                     revoked = True
 
@@ -813,7 +933,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         original, pending = root.calls
         self.assertEqual((original.reference, original.result, pending.attempts), (sent[0][1], None, 0))
-        self.assertEqual(original.attempts, 1 if mode in ("before", "budget") else 2)
+        self.assertEqual(original.attempts, 2 if mode in ("save", "lookup") else 1)
+        self.assertEqual(sum(e.kind == "tool_started" for e in journal.events), original.attempts)
         self.assertEqual(restored.tool_calls, original.attempts)
         self.assertNotIn("tool_completed", [event.kind for event in journal.events])
         self.assertEqual(journal.events[-1].call_ref, "write")
@@ -907,7 +1028,9 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stopped.is_set())
         self.assertEqual(calls, ["check"] if phase == "tool" else [])
         parent, child = journal.value.jobs
-        self.assertEqual([item.state for item in parent.calls], ["running", "pending"])
+        # 子任务在查询参数校验期间中断，父任务尚未登记此次查询。
+        self.assertEqual([item.state for item in parent.calls], ["pending", "pending"])
+        self.assertTrue(all(item.execution_ref is None for item in parent.calls))
         self.assertEqual(child.model_inflight, phase == "model")
         if phase == "tool":
             self.assertEqual(child.calls[0].state, "running")
@@ -1336,8 +1459,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                                 parent_ref=child.job_ref, created_by_call_ref="create_G", depth=2)
 
         class ObservedJournal(Journal):
-            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent) -> None:
-                await super().save(value, event)
+            async def save(self, value: RuntimeSnapshot, event: RuntimeEvent, *, expected=None) -> None:
+                await super().save(value, event, expected=expected)
                 if value.job(child.job_ref).status is not JobStatus.RUNNING:
                     parent_closed.set()
 

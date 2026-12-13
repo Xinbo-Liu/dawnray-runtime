@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/dawnray.svg" width="40" alt=""> Dawnray</h1>
 
 <p align="center">
-  <strong>A Python runtime for agents that resume interrupted tasks</strong><br>
-  Python 3.12+ · Standard library only · <a href="LICENSE">MIT</a> · Beta
+  <strong>Recover interrupted tool calls in Python agents</strong><br>
+  Python 3.12+ · Standard-library core · <a href="LICENSE">MIT</a> · Beta
 </p>
 
 <p align="center">
@@ -11,33 +11,28 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Dawnray lets an agent pick up where it left off after a service restart. The model chooses the tools to call. Dawnray runs them in order, saves each result and sends the results back to the model.
+Dawnray records tool calls in Python agents. When a worker restarts, it reuses confirmed results, retries reads you have marked safe and pauses dependent calls while a write remains unconfirmed.
 
-## Where does the agent pick up?
+Consider a code review agent that posts a comment and sends the reviewer a link. The service saves the comment, but the worker exits before receiving its ID. The next worker knows where the workflow stopped. To send the right link, it still needs to find that comment.
 
-A model can request several actions in a single turn. Dawnray saves the requests in order. It records each call just before it starts and saves the result when the tool returns.
+## How tool recovery fits into a workflow
 
-On restart, your application loads the saved progress. If the worker stopped between calls, Dawnray reuses the results it already has and continues with the next call.
+[LangGraph checkpoints](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency) track progress through the graph. An external service can finish a write before the graph records the reply. Dawnray saves an operation ID before dispatch so your application can use the same ID to look up the result after a restart.
 
-![Dawnray reuses saved results, stops by default at a call with an unknown outcome and leaves later calls pending.](docs/recovery.svg)
+When the service confirms the write, Dawnray saves the original comment ID and the workflow can send the link. A new attempt is allowed only if the service confirms that no earlier request took effect or can take effect later. If the outcome is still unknown, the notification waits.
 
-If the worker stopped during a call, **the tool may have succeeded before the worker could save the result.**
+![Reuse confirmed results and wait for evidence before proceeding](docs/recovery.svg)
 
-A code review agent can safely read a CI check again. If the agent was posting a comment on a pull request, retrying could leave two copies of the same comment.
+## Choose an entry point
 
-By default, Dawnray marks the task as blocked so your application can check what happened. For operations that are safe to repeat, you can allow a retry during recovery. Once the retry succeeds, Dawnray continues with the next call.
+| Application                               | Where to integrate                                                                                           |
+|-------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| Existing Python tools                     | Give the operation a durable business key with [ToolExecutor](docs/execution.md)                             |
+| Ordered calls in LangGraph                | Use [DawnrayToolNode](integrations/langchain/README.md) with your graph and checkpointer                     |
+| Independent calls in LangChain            | Add [RecoveryMiddleware](integrations/langchain/middleware.md) to `create_agent` to keep parallel scheduling |
+| An agent that needs a full execution loop | Run your model, tools and subtasks with [RuntimeEngine](docs/integration.md)                                 |
 
-## When to choose Dawnray
-
-[LangChain](https://docs.langchain.com/oss/python/langchain/agents) lets you track calls and control retries with [tool middleware](https://docs.langchain.com/oss/python/langchain/middleware/custom). [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence) can resume a workflow from a checkpoint and apply [retry policies to individual nodes](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency).
-
-Dawnray is useful when several agents share tools. You define recovery **once per operation**, right on the tool. Every agent follows the same rules, even when the model picks a different set of tools or calls them in a different order.
-
-## Integration
-
-Download the wheel from GitHub Releases and install it with `python -m pip install PATH_TO_WHEEL`, replacing `PATH_TO_WHEEL` with the downloaded file. To install from source, run `python -m pip install .` from the source root.
-
-Use `ToolOperation` to set separate policies for reading a check and posting its summary.
+A single tool can use different recovery policies for reads and writes.
 
 ```python
 from dawnray_runtime.tool_catalog import ToolOperation
@@ -48,6 +43,16 @@ operations = (
 )
 ```
 
-The [integration guide](docs/integration.md) covers model and tool adapters, permissions and saving progress. To resume a task, load the latest committed snapshot with the same version of Dawnray that saved it.
+## Installation
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release process](RELEASING.md)
+Use Python 3.12 or later. From the repository root, run `python -m pip install .` for the core package or `python -m pip install . ./integrations/langchain` for LangChain and LangGraph support.
+
+The [integration guide](docs/integration.md) covers permissions, [durable storage](docs/sqlite.md) and reconciliation. Keep one active worker per operation. Resume tasks with the same version of Dawnray that saved them.
+
+## Recovery in practice
+
+In the [lost reply experiment](docs/experiment.md), a worker exits immediately after a simulated service commits a comment. Blind replay leaves two comments. Manual lookup and Dawnray each leave one and send the notification with the original comment ID.
+
+![Restarting the worker and recovering the original comment before notifying the reviewer](docs/restart.gif)
+
+[Recover a graph across processes](integrations/langchain/examples/README.md) · [More integrations](community/README.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release process](RELEASING.md)

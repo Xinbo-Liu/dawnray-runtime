@@ -1,0 +1,2 @@
+include middleware.md
+include examples/*.py examples/*.md

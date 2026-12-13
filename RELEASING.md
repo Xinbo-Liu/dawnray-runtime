@@ -48,20 +48,38 @@ Use `python -m twine check --strict` with the wheel and source distribution path
 
 ## Prepare the public repository
 
-At the first approved Beta, create a new, empty `dawnray-runtime` repository under the maintainer's personal GitHub account. Keep the development repository private. Use an independent Git history for public releases.
+Maintain `dawnray-runtime` under the maintainer’s personal GitHub account. Keep the development repository private. Use an independent Git history for public releases.
 
 Set the public repository's `PUBLIC_REPOSITORY` Actions variable to its full `OWNER/dawnray-runtime` name. Enable private vulnerability reporting. Protect `main` and release tags matching `v*`. Configure reviewers and restrict deployments to release tags in the `github-release` environment.
 
 ## Promote a reviewed version
 
-1. Freeze the candidate commit. Check the version, source ZIP, license, attribution, public commit identity, documentation and test data. Inspect the full tree for private information. Verify the same wheel on Linux, Windows and macOS.
+1. Freeze the candidate commit. Check the version, source ZIP, license, attribution, public commit identity, documentation and test data. Inspect the full tree for private information. Verify the same pair of wheels on Linux, Windows and macOS.
 2. Export the reviewed source ZIP. For the first release, commit its contents as a new root. For later releases, start from public `main`, reconcile contributions and review the complete diff, including removed files. Each release adds one commit to the public history. Keep the mapping between the private candidate and public commit in the private repository.
 3. Compare the proposed public Git tree with the approved tree before pushing. Resolve any differences in development and repeat verification. After the public build passes, tag the approved public commit `v<VERSION>`. Pushing a tag runs verification only.
 4. Run **Verify runtime** manually on the protected tag. Leave `publish_tag` blank for verification only. Repeat the exact tag in `publish_tag` to request a GitHub release. Leave `publish_pypi` off for GitHub alone.
-5. The manual run builds fresh files and installs the same wheel offline on all three platforms. Review the artifact, project links, digests and release notes before approving `github-release`. GitHub receives all four files. A Beta is marked as a prerelease and leaves the latest stable release in place.
+5. The manual run builds both packages once. Each platform first checks the runtime offline and then installs the adapter with framework dependencies. Review both artifacts, links, checksums and release notes before approving `github-release`. GitHub receives the four core files plus the adapter wheel, source distribution and `LANGCHAIN-SHA256SUMS.txt`. A Beta is marked as a prerelease and leaves the latest stable release in place.
 
 ## Optional PyPI upload
 
 Configure a PyPI trusted publisher for the personal owner, public repository, `verify.yml` and the `pypi` environment. Restrict that environment to release tags and configure its own reviewers.
 
 When planning a release to both destinations, select `publish_pypi` during the manual run. After the GitHub release succeeds, check its digests before approving `pypi`. The job uploads the same wheel and source distribution using OIDC. Verify the version on the package index. If this step fails, check the index and rerun only the failed upload job with the original artifacts.
+
+## Optional LangChain distribution
+
+The [adapter](integrations/langchain/README.md) has the same version as the runtime and declares an exact dependency on it. The release check validates both declarations against the committed source. To reproduce CI, use these commands in place of the core-only build and verification above. Start with empty output directories.
+
+```sh
+python -I scripts/build_release.py --adapter-dir ../adapter-dist
+python -m twine check --strict dist/*.whl dist/*.tar.gz ../adapter-dist/*.whl ../adapter-dist/*.tar.gz
+python -I scripts/verify_release.py --adapter-dir ../adapter-dist
+```
+
+On shells without glob expansion, pass the four distribution paths to Twine explicitly. All pull requests, including stacked changes, run the checks. The verifier compares both packages to the same source archive, checks the adapter digests and metadata, installs the matching wheels and runs the framework tests and cross-process recovery. Framework dependencies require index access or a configured wheel cache. The core verification runs first in a clean environment.
+
+Register a separate [PyPI trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `langchain-dawnray` with the public owner, repository, workflow and protected environment used for the core. To release both packages, confirm the protected tag and opt into both `publish_pypi` and `publish_langchain`. The second upload waits for the runtime upload and uses only the verified `langchain-candidate` files. Review the adapter digests before approval. A private checkout cannot select a public release destination.
+
+## LangChain directory
+
+Once both distributions and the tagged guide are publicly available, follow the [listing checklist](community/langchain-listing.md). The form points to the public middleware guide. Confirm installation from the index in a new environment before making a submission.

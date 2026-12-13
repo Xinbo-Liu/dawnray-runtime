@@ -1,0 +1,33 @@
+name: Integration feedback
+description: Share a first run or a recovery boundary using synthetic data.
+body:
+  - type: markdown
+    attributes:
+      value: Do not attach live logs, database files, credentials or customer information. Use SECURITY.md for private reports.
+  - type: input
+    id: versions
+    attributes:
+      label: Python, Dawnray, framework versions and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: trial
+    attributes:
+      label: What did you try and where did you get stuck?
+      description: Include the smallest synthetic steps, time to the first result and any help needed.
+    validations:
+      required: true
+  - type: textarea
+    id: effects
+    attributes:
+      label: What changed in the external service?
+      description: If applicable, include the interruption point, attempts, confirmed writes and available receipts.
+  - type: dropdown
+    id: use
+    attributes:
+      label: How far did you get?
+      options:
+        - Installation
+        - Local demo
+        - Trial in an existing workflow
+        - Repeated use

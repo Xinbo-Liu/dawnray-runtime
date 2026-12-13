@@ -97,29 +97,45 @@ class CallRecord:
     result: ToolResult | None = None
     attempts: int = 0
     execution_ref: str | None = None
+    absent_through: int = 0
 
     def __post_init__(self) -> None:
-        """未获准的操作不能重试。只有已经派发的调用才有执行身份和回执。"""
+        """只有绑定了操作的调用才能登记尝试。准入拒绝可以直接形成回执。"""
         if type(self.call) is not ToolCall or (self.result is not None and type(self.result) is not ToolResult):
             raise ValueError("runtime_call_invalid")
         if self.operation_id is not None and (not isinstance(self.operation_id, str) or not self.operation_id.strip()):
             raise ValueError("runtime_call_operation_invalid")
         if type(self.retry_safe) is not bool or (self.retry_safe and self.operation_id is None):
             raise ValueError("runtime_call_retry_invalid")
-        if type(self.attempts) is not int or self.attempts < 0 or (self.attempts > 1 and not self.retry_safe):
+        if (type(self.attempts) is not int or type(self.absent_through) is not int
+                or not 0 <= self.absent_through <= self.attempts
+                or (self.attempts and self.operation_id is None)
+                or (self.attempts > self.absent_through + 1 and not self.retry_safe)):
             raise ValueError("runtime_call_attempts_invalid")
+        if self.attempts == self.absent_through and self.result is not None and not self.result.rejected:
+            raise ValueError("runtime_call_not_started")
         if not self.attempts:
-            if self.execution_ref is not None or self.result is not None:
+            if self.execution_ref is not None:
                 raise ValueError("runtime_call_not_started")
         elif not isinstance(self.execution_ref, str) or not self.execution_ref.strip():
             raise ValueError("runtime_call_execution_ref_invalid")
+
+    @property
+    def charges(self) -> int:
+        """每次登记消耗一份工具额度。登记前直接拒绝的请求也消耗一份。"""
+        return self.attempts + int(self.result is not None and self.attempts == self.absent_through)
+
+    @property
+    def unresolved(self) -> bool:
+        """仅在派发后既无回执又未确认未执行时需要核实。"""
+        return self.result is None and self.attempts > self.absent_through
 
     @property
     def state(self) -> Literal["pending", "running", "completed"]:
         """按已登记的尝试和回执推导状态。恢复时 running 表示结果尚未确认。"""
         if self.result is not None:
             return "completed"
-        return "running" if self.attempts else "pending"
+        return "running" if self.unresolved else "pending"
 
     @property
     def reference(self) -> str:
@@ -214,7 +230,7 @@ class RuntimeJob:
         replies = {}
         stopped = False
         for record in self.calls:
-            if stopped and record.attempts:
+            if stopped and record.charges:
                 raise ValueError("runtime_call_out_of_order")
             if (result := record.result) is None:
                 stopped = True
@@ -252,6 +268,7 @@ class RuntimeSnapshot:
     model_calls: int = 0
     tool_calls: int = 0
     delegations: int = 0
+    host_operation: bool = False
 
     def __post_init__(self) -> None:
         """核对父子闭包、共享预算和唯一根任务，不接受脱离根账本的子任务。"""
@@ -267,6 +284,15 @@ class RuntimeSnapshot:
         root = by_ref[self.root_ref]
         if root.parent_ref is not None:
             raise ValueError("runtime_root_invalid")
+        # 只有宿主建立的独立操作可以省略模型。普通模型也可能恰好只发出一项调用。
+        if type(self.host_operation) is not bool:
+            raise ValueError("runtime_snapshot_invalid")
+        if self.host_operation and (
+            len(self.jobs) != 1 or self.model_calls or root.model_inflight or root.incomplete_output
+            or root.response_context_json is not None or len(root.calls) != 1
+            or len(root.messages) != root.initial_message_count + 1 + int(root.calls[0].result is not None)
+        ):
+            raise ValueError("single_host_operation_required")
         if sum(job.parent_ref is not None and job.status is JobStatus.RUNNING for job in self.jobs
                ) > self.limits.active_children:
             raise ValueError("runtime_active_children_exceeded")
@@ -287,7 +313,7 @@ class RuntimeSnapshot:
                               (self.tool_calls, self.limits.tool_calls), (self.delegations, self.limits.delegations)):
             if type(used) is not int or not 0 <= used <= maximum:
                 raise ValueError("runtime_budget_invalid")
-        if self.delegations != len(origins) or sum(r.attempts for job in self.jobs for r in job.calls) > self.tool_calls:
+        if self.delegations != len(origins) or sum(r.charges for job in self.jobs for r in job.calls) > self.tool_calls:
             raise ValueError("runtime_budget_inconsistent")
 
     def job(self, reference: str) -> RuntimeJob:

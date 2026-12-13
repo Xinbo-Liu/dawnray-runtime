@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/dawnray.svg" width="40" alt=""> Dawnray · 曦光</h1>
 
 <p align="center">
-  <strong>支持任务恢复的 Python 智能体运行时</strong><br>
-  Python 3.12+ · 仅依赖标准库 · <a href="LICENSE">MIT</a> · Beta
+  <strong>让智能体在工具调用中断后核实结果、继续执行</strong><br>
+  Python 3.12+ · 核心包仅依赖标准库 · <a href="LICENSE">MIT</a> · Beta
 </p>
 
 <p align="center">
@@ -11,33 +11,28 @@
   <a href="CHANGELOG.md">版本记录</a>
 </p>
 
-Dawnray 让智能体在服务重启后继续处理未完成的任务。模型决定要用哪些工具，Dawnray 按顺序调用它们，逐一保存结果，再把结果交回模型。
+Dawnray 为智能体保存每次工具调用的执行记录。任务恢复时，它会复用已确认的结果，按预先设定的规则重试读取，并在写入结果尚未确认时暂停依赖它的后续操作。
 
-## 任务从哪一步继续？
+假设代码审查助手要在拉取请求里发布一条评论，再把链接发给审查人。评论已经保存，工作进程却在收到评论编号前退出。此时，进度记录能告诉下一位执行者上次运行到了哪一步。要继续发送正确的链接，还需要找到那条评论。
 
-模型可以在一轮对话中请求多项操作。Dawnray 会先保存这一轮的所有请求，再按顺序调用工具。每次调用前，Dawnray 记录这一步已经开始，工具返回后再保存结果。
+## 工作流和工具如何配合
 
-如果服务在两次调用之间中断，应用加载上次保存的进度后，Dawnray 就能沿用已有的结果，从下一步继续。
+[LangGraph 的检查点](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency)保存图的进度。外部服务可能在图保存结果之前就完成了写入。Dawnray 在调用工具之前保存操作标识，让应用在恢复后仍能用同一个标识查询服务。
 
-![Dawnray 直接使用已有结果。遇到结果未知的调用，默认停在这一步，后续操作暂不执行。](docs/recovery.zh-CN.svg)
+当服务确认评论已经发布，Dawnray 会保存原来的评论编号，工作流可以继续通知。只有服务明确确认之前的请求均未生效、以后也不会再生效，才允许重新尝试一次。如果暂时无法判断，依赖这条评论的操作会继续等待。
 
-如果服务在调用工具时中断，**工具可能已经执行成功，应用却还没保存结果。**
+![复用已确认的结果，等待外部服务确认写入后继续](docs/recovery.zh-CN.svg)
 
-智能体在审查 Pull Request 时，可以放心地再读一次 CI 检查结果。如果它刚刚发了一条评论，却没收到确认，重试就可能发出两条相同的评论。
+## 选择接入方式
 
-Dawnray 默认将任务标为阻塞，方便应用核对这次调用的结果。对于读取检查结果这类可以安全重复的操作，你可以允许恢复时自动重试。重试成功后，Dawnray 会继续执行下一步。
+| 现有应用                           | 接入位置                                                                                          |
+|------------------------------------|---------------------------------------------------------------------------------------------------|
+| Python 工具函数                    | 用 [ToolExecutor](docs/execution.md#在现有应用中执行一项操作) 为操作指定稳定的业务标识            |
+| LangGraph 中有先后依赖的工具       | 用 [DawnrayToolNode](integrations/langchain/README.md) 顺序执行同批调用，沿用原图和检查点         |
+| LangChain 中相互独立的工具         | 在 `create_agent` 中加入 [RecoveryMiddleware](integrations/langchain/middleware.md)，保留并行调度 |
+| 需要模型调用、工具执行和子任务调度 | 用 [RuntimeEngine](docs/integration.zh-CN.md) 管理完整的执行循环                                  |
 
-## 何时选择 Dawnray
-
-在 [LangChain](https://docs.langchain.com/oss/python/langchain/agents) 中，你可以通过[工具中间件](https://docs.langchain.com/oss/python/langchain/middleware/custom)记录调用，决定何时重试。[LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence) 支持从检查点恢复工作流，也可以为[不同节点设置重试策略](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency)。
-
-如果多个智能体共用一组工具，Dawnray 让你在**定义工具时就为每种操作设定恢复规则**。模型可以自由组合工具，所有使用这些工具的智能体都会遵循同一套规则。
-
-## 接入应用
-
-从 GitHub Releases 下载 wheel 文件，把 `PATH_TO_WHEEL` 换成文件路径，执行 `python -m pip install PATH_TO_WHEEL`。也可以在源码根目录执行 `python -m pip install .`。
-
-用 `ToolOperation` 分别设置读取检查结果和发布摘要评论的恢复策略。
+在同一工具中，读取检查结果和发布评论可以分别配置恢复策略。
 
 ```python
 from dawnray_runtime.tool_catalog import ToolOperation
@@ -48,6 +43,16 @@ operations = (
 )
 ```
 
-[接入指南](docs/integration.zh-CN.md)介绍如何连接模型与工具、设置权限和保存进度。恢复任务时，请使用保存快照时的 Dawnray 版本，加载最近一次提交的快照。
+## 安装
 
-[参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [发布流程](RELEASING.md)
+使用 Python 3.12 或更高版本。从源码安装核心包，在仓库根目录运行 `python -m pip install .`。需要 LangChain 或 LangGraph 时，运行 `python -m pip install . ./integrations/langchain`。
+
+[接入指南](docs/integration.zh-CN.md)介绍如何设置权限、[保存进度](docs/sqlite.md#单机持久化)和核实结果。每个操作同时由一名执行者负责。恢复任务时，使用保存快照时的 Dawnray 版本。
+
+## 故障恢复实测
+
+在[进程中断对照实验](docs/experiment.md#评论已发出但回执丢失)中，模拟服务保存评论后，进程立即退出。直接重发留下了两条评论。手工回查和 Dawnray 都只留下一条，并用原来的评论编号发送通知。
+
+![进程重新启动，查到原评论后继续通知](docs/restart.gif)
+
+[跨进程恢复 LangGraph 工作流](integrations/langchain/examples/README.md) · [更多接入案例](community/README.md#中文实验导读) · [路线图](docs/roadmap.md#参与试用) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [发布流程](RELEASING.md)

@@ -1,0 +1,246 @@
+"""在真实 LangGraph 检查点上核对外部提交、超时、中断与重放。"""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated
+from unittest import IsolatedAsyncioTestCase
+
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import InjectedState, ToolRuntime
+from langgraph.prebuilt.tool_node import ToolInvocationError
+from langgraph.types import Command
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
+
+from langchain_dawnray import DawnrayToolNode, execution_ref
+
+
+def plan(*actions, turn="review"):
+    """每个动作使用独立的模型调用编号。"""
+    return {"messages": [AIMessage(id=turn, content="", tool_calls=[
+        {"name": "review", "args": {"action": action}, "id": f"{turn}-{index}"}
+        for index, action in enumerate(actions)
+    ])]}
+
+
+class NodeTests(IsolatedAsyncioTestCase):
+    """切换图实例后只通过检查点和文件日志恢复。"""
+
+    def setUp(self):
+        self.journal = Path(self.enterContext(TemporaryDirectory())) / "calls.db"
+        self.saver = InMemorySaver()
+        self.config = {"configurable": {"thread_id": "thread"}}
+
+    def graph(self, review, **options):
+        builder = StateGraph(MessagesState)
+        builder.add_node("tools", DawnrayToolNode([review], journal=self.journal, **options))
+        builder.add_edge(START, "tools")
+        builder.add_edge("tools", END)
+        return builder.compile(checkpointer=self.saver)
+
+    async def test_missing_reply_pauses_the_batch_until_verified(self):
+        steps = []
+        receipts = {}
+        available = False
+
+        @tool
+        async def review(action: str, runtime: ToolRuntime) -> str:
+            """读取、发布或通知。"""
+            steps.append((action, runtime.tool_call_id))
+            if action == "post":
+                receipts[execution_ref()] = "comment #7"
+                raise TimeoutError("reply lost")
+            return action
+
+        async def lookup(request, identity):
+            self.assertEqual(request.tool_call["args"], {"action": "post"})
+            return receipts[identity] if available else None
+
+        node = self.graph(review, reconcile=lookup)
+        with self.assertRaises(TimeoutError):
+            await node.ainvoke(plan("read", "post", "notify"), self.config, durability="sync")
+        restored = self.graph(review, reconcile=lookup)
+        paused = await restored.ainvoke(None, self.config)
+        self.assertEqual(paused["__interrupt__"][0].value["execution_ref"], next(iter(receipts)))
+        paused = await restored.ainvoke(Command(resume="untrusted result"), self.config)
+        self.assertEqual(paused["__interrupt__"][0].value["tool_call_id"], "review-1")
+        self.assertEqual(steps, [("read", "review-0"), ("post", "review-1")])
+        available = True
+        result = await restored.ainvoke(Command(resume=True), self.config)
+        self.assertEqual(steps, [("read", "review-0"), ("post", "review-1"), ("notify", "review-2")])
+        self.assertEqual([(m.tool_call_id, m.content) for m in result["messages"][1:]],
+                         [("review-0", "read"), ("review-1", "comment #7"), ("review-2", "notify")])
+
+    async def test_replanned_call_reuses_receipt_only_when_authorized(self):
+        attempts = []
+        allowed = True
+
+        @tool
+        def review(action: str) -> ToolMessage:
+            """带 JSON 附件的结果。"""
+            attempts.append(execution_ref())
+            return ToolMessage(content=action, artifact={"n": 2}, tool_call_id="review-0")
+
+        async def authorize(request):
+            if not allowed:
+                raise PermissionError
+
+        graph = self.graph(review, key=lambda request: "post:42", authorize=authorize)
+        await graph.ainvoke(plan("post"), self.config)
+        allowed = False
+        with self.assertRaises(PermissionError):
+            await graph.ainvoke(plan("post", turn="again"), self.config)
+        allowed = True
+        result = await graph.ainvoke(None, self.config)
+        reply = result["messages"][-1]
+        self.assertEqual((reply.tool_call_id, reply.artifact), ("again-0", {"n": 2}))
+        self.assertEqual(len(attempts), 1)
+        self.saver = InMemorySaver()
+        separate = self.graph(review, key=lambda request: "post:42", scope="another tenant")
+        await separate.ainvoke(plan("post"), self.config)
+        self.assertEqual(len(set(attempts)), 2)
+
+    async def test_conflicting_receipt_stops_notification_until_corrected(self):
+        """外部回执即便带正确编号，也不能用另一工具的结果解锁下一项。"""
+        actions = []
+        supplied_name = "archive"
+
+        @tool
+        async def review(action: str) -> str:
+            """发布或通知。"""
+            actions.append(action)
+            if action == "post":
+                raise TimeoutError
+            return "notified"
+
+        async def lookup(request, identity):
+            return ToolMessage(content="comment #7", name=supplied_name,
+                               tool_call_id=request.tool_call["id"])
+
+        graph = self.graph(review, reconcile=lookup)
+        with self.assertRaises(TimeoutError):
+            await graph.ainvoke(plan("post", "notify"), self.config, durability="sync")
+        with self.assertRaisesRegex(ValueError, "matching"):
+            await graph.ainvoke(None, self.config, durability="sync")
+        self.assertEqual(actions, ["post"])
+        supplied_name = None
+        resumed = await graph.ainvoke(None, self.config, durability="sync")
+        self.assertEqual(resumed["messages"][-2].name, "review")
+        self.assertEqual(actions, ["post", "notify"])
+
+    async def test_missing_checkpointer_fails_before_first_tool(self):
+        @tool
+        def review(action: str) -> str:
+            """缺少检查点时禁止派发。"""
+            self.fail("unexpected dispatch")
+
+        self.saver = None
+        with self.assertRaisesRegex(ValueError, "checkpointer"):
+            await self.graph(review).ainvoke(plan("post"), self.config)
+        self.assertFalse(self.journal.exists())
+
+    async def test_invalid_model_arguments_do_not_create_an_unknown_write(self):
+        @tool
+        def review(action: int) -> str:
+            """仅接收整数编号。"""
+            self.fail("unexpected dispatch")
+
+        graph = self.graph(review)
+        for state in (plan("bad"), None):
+            with self.assertRaises(ValidationError):
+                await graph.ainvoke(state, self.config, durability="sync")
+
+    async def test_duplicate_call_ids_rejected_before_first_dispatch(self):
+        @tool
+        def review(action: str) -> str:
+            """不允许派发。"""
+            self.fail("duplicate IDs")
+
+        state = plan("read", "post")
+        state["messages"][0].tool_calls[1]["id"] = "review-0"
+        with self.assertRaisesRegex(ValueError, "unique"):
+            await self.graph(review).ainvoke(state, self.config)
+
+    async def test_custom_validation_is_preserved_before_dispatch(self):
+        class Args(BaseModel):
+            action: str
+
+            @field_validator("action")
+            @classmethod
+            def allowed(cls, action):
+                if action not in {"read", "post"}:
+                    raise ValueError("unknown action")
+                return action
+
+        @tool(args_schema=Args)
+        def review(action: str) -> str:
+            """只允许已登记的动作。"""
+            self.fail("unexpected dispatch")
+
+        graph = self.graph(review)
+        for state in (plan("bad"), None):
+            with self.assertRaisesRegex(ValidationError, "unknown action"):
+                await graph.ainvoke(state, self.config, durability="sync")
+
+    async def test_injected_fields_preserve_field_and_model_checks(self):
+        """校验使用真实调用编号和图状态，错误计划不生成外部操作。"""
+        class Args(BaseModel):
+            action: str
+            ref: Annotated[str, InjectedToolCallId]
+            history: Annotated[list, InjectedState("messages")]
+
+            @field_validator("action")
+            @classmethod
+            def allowed(cls, value):
+                if value == "bad":
+                    raise ValueError("unknown action")
+                return value
+
+            @model_validator(mode="after")
+            def matches_plan(self):
+                if self.action != "read" or self.ref != self.history[-1].tool_calls[0]["id"]:
+                    raise ValueError("action does not match the plan")
+                return self
+
+        calls = []
+
+        @tool(args_schema=Args)
+        def review(action: str, ref: Annotated[str, InjectedToolCallId],
+                   history: Annotated[list, InjectedState("messages")]) -> str:
+            """记录通过校验的调用。"""
+            calls.append((action, ref, history[-1].id))
+            return "ok"
+
+        graph = self.graph(review)
+        for action in ("bad", "post"):
+            config = {"configurable": {"thread_id": action}}
+            for state in (plan(action), None):
+                with self.assertRaises(ValidationError) as caught:
+                    await graph.ainvoke(state, config, durability="sync")
+                self.assertNotIn("history", str(caught.exception.errors()))
+        self.assertEqual(calls, [])
+        await graph.ainvoke(plan("read"), self.config, durability="sync")
+        await graph.ainvoke(None, self.config, durability="sync")
+        self.assertEqual(calls, [("read", "review-0", "review")])
+
+    async def test_validation_error_after_handler_entry_still_needs_confirmation(self):
+        """工具自身写入后校验响应失败，不能按输入预检失败自动重发。"""
+        class Response(BaseModel):
+            number: int
+
+        calls = []
+
+        @tool
+        def review(action: str, state: Annotated[dict, InjectedState]) -> str:
+            """执行动作后校验外部响应。"""
+            calls.append(action)
+            return str(Response.model_validate({"number": "invalid"}))
+
+        graph = self.graph(review)
+        with self.assertRaisesRegex(ToolInvocationError, "number"):
+            await graph.ainvoke(plan("post", "notify"), self.config, durability="sync")
+        result = await graph.ainvoke(None, self.config, durability="sync")
+        self.assertEqual(result["__interrupt__"][0].value["reason"], "tool_result_unknown")
+        self.assertEqual(calls, ["post"])

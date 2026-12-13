@@ -34,8 +34,11 @@ class FileJournal:
 
     path: Path
 
-    async def save(self, snapshot: RuntimeSnapshot, event: RuntimeEvent) -> None:
+    async def save(self, snapshot: RuntimeSnapshot, event: RuntimeEvent, *,
+                   expected: RuntimeSnapshot | None = None) -> None:
         """在引擎继续执行前保存当前进度。"""
+        if self.path.exists() and loads_snapshot(self.path.read_text(encoding="utf-8")) != expected:
+            raise ValueError("journal_stale_writer")
         staged = self.path.with_suffix(".tmp")
         staged.write_text(dumps_snapshot(snapshot), encoding="utf-8")
         staged.replace(self.path)

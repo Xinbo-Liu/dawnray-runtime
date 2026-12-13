@@ -31,7 +31,7 @@ def unconfirmed_call(job: RuntimeJob) -> CallRecord | None:
     """已关闭的任务不再参与恢复。批内至多一项已登记且没有回执。"""
     if job.status is not JobStatus.RUNNING:
         return None
-    return next((item for item in job.calls if item.attempts and item.result is None), None)
+    return next((item for item in job.calls if item.unresolved), None)
 
 
 def block_unknown(job: RuntimeJob) -> RuntimeJob:

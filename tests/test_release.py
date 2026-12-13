@@ -18,6 +18,39 @@ _VERIFY = runpy.run_path(str(_SCRIPTS / "verify_release.py"))
 class ReleasePolicyTests(unittest.TestCase):
     """在临时文件中演练从内部验收到公开版本的切换。"""
 
+    def test_adapter_must_have_the_same_version_and_exact_pin(self) -> None:
+        check = _BUILD["check_adapter_version"]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "integrations/langchain/pyproject.toml"
+            manifest.parent.mkdir(parents=True)
+            for version, pin in (("0.1.0b2", "==0.1.0b2"), ("0.1.0b3", "==0.1.0b2"),
+                                 ("0.1.0b2", "==0.1.0b1"), ("0.1.0b2", ">=0.1.0b2")):
+                manifest.write_text(f'[project]\nname = "langchain-dawnray"\nversion = "{version}"\n'
+                                    f'dependencies = ["dawnray-runtime{pin}"]\n', encoding="utf-8")
+                if version == "0.1.0b2" and pin == "==0.1.0b2":
+                    check(root, version)
+                else:
+                    with self.assertRaisesRegex(ValueError, "adapter version"):
+                        check(root, "0.1.0b2")
+
+    def test_adapter_metadata_checks_built_version_and_runtime_pin(self) -> None:
+        check = _VERIFY["check_metadata"]
+        files = {
+            "pyproject.toml": (b'[project]\nname="langchain-dawnray"\nversion="1.2.3"\n'
+                               b'description="Adapter"\nrequires-python=">=3.12"\n'
+                               b'license="MIT"\nreadme="README.md"\ndependencies=["dawnray-runtime==1.2.3"]'),
+            "README.md": b"Guide",
+        }
+        raw = (b"Metadata-Version: 2.4\nName: langchain-dawnray\nVersion: 1.2.3\nSummary: Adapter\n"
+               b"Requires-Python: >=3.12\nLicense-Expression: MIT\nDescription-Content-Type: text/markdown\n"
+               b"Requires-Dist: dawnray-runtime==1.2.3\n\nGuide")
+        for kind in ("wheel", "sdist"):
+            self.assertEqual(check(raw, files, kind, adapter_version="1.2.3"), {})
+            for broken in (raw.replace(b"==1.2.3", b">=1.2.3"), raw.replace(b"Version: 1.2.3", b"Version: 1.2.4")):
+                with self.assertRaises(ValueError):
+                    check(broken, files, kind, adapter_version="1.2.3")
+
     def test_release_channels_and_tags(self) -> None:
         channel = _BUILD["release_channel"]
         self.assertEqual(channel("0.1.0a6", "", public=False), "Alpha")

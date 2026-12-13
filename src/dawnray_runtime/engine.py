@@ -54,12 +54,8 @@ from dawnray_runtime.state import (
     RuntimeSnapshot,
     ToolResult,
 )
-from dawnray_runtime.tool_catalog import ToolArgumentIssue, ToolBinding, ToolSpec
-from dawnray_runtime.tool_dispatcher import (
-    RetryNotDispatched,
-    ToolDispatcher,
-    plan_calls,
-)
+from dawnray_runtime.tool_catalog import ToolBinding, ToolSpec
+from dawnray_runtime.tool_dispatcher import Rejection, ToolDispatcher, plan_calls
 from dawnray_runtime.tool_specs import _CONTEXT, _DELEGATE, _READ, _WAIT
 from dawnray_runtime.transitions import (
     CallCounter,
@@ -101,13 +97,17 @@ class RuntimeEngine:
         self,
         snapshot: RuntimeSnapshot,
         *,
-        model: ModelPort,
+        model: ModelPort | None,
         journal: RuntimeJournalPort,
         tools: RuntimeToolsPort,
         authorization: RuntimeAuthorizationPort,
         clock: Callable[[], float] = time,
     ) -> None:
         """注入中立端口。恢复复用原快照和预算，截断工具批次不得重新派发。"""
+        if model is None and not snapshot.host_operation:
+            raise ValueError("tool_plan_required")
+        if snapshot.host_operation and model is not None:
+            raise ValueError("host_operation_cannot_use_model")
         for job in snapshot.jobs:
             if job.status is JobStatus.RUNNING and job.calls:
                 if job.incomplete_output:
@@ -122,17 +122,12 @@ class RuntimeEngine:
         self._initial_cancels = 0
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._interrupted: Exception | asyncio.CancelledError | None = None
-        catalog, bindings = tools.catalog, tools.bindings
-        self._dispatcher = ToolDispatcher(catalog, (
+        self._dispatcher = ToolDispatcher(tools, (
             ToolBinding(_DELEGATE.tool_ref, self._delegate),
             ToolBinding(_READ.tool_ref, self._read_child),
             ToolBinding(_WAIT.tool_ref, self._read_child),
             ToolBinding(_CONTEXT.tool_ref, self._read_context),
-            *bindings,
-        ), select=self._select_tool, invalid_arguments=self._invalid_arguments,
-           unavailable_call=tools.unavailable_call,
-           catalog_unavailable=tools.catalog_unavailable)
-        self._host_specs = {binding.tool_ref: catalog.get(binding.tool_ref) for binding in bindings}
+        ))
 
     def _remaining(self) -> float:
         """队列、模型、工具和子任务共用原截止，并传播已触发的根级中断。"""
@@ -157,10 +152,21 @@ class RuntimeEngine:
         root = self._workers.get(self.snapshot.root_ref)
         return self._cancelled() or (root is not None and (root.done() or root.cancelling() > 0))
 
-    async def _authorize(self, job: RuntimeJob) -> None:
+    async def _authorize(self, job: RuntimeJob, *, dispatch: CallRecord | None = None) -> None:
         """在异步核权前后都拒绝已关闭的任务。"""
         self._check_dispatch(job)
-        await self.authorization.check(job)
+        try:
+            await self.authorization.check(job)
+        except Exception:
+            # 只有派发前的核权回调能在此证明尚未进入处理器。旧尝试仍待核实时保留原记录。
+            if dispatch is not None:
+                # 沿用当前任务、截止和日志租约检查。失去写入权时不能自行解除阻断。
+                await self._job_change(
+                    job.job_ref, partial(replace_call, previous=dispatch,
+                                         updated=replace(dispatch, absent_through=dispatch.attempts)),
+                    RuntimeEvent("tool_not_dispatched", job.job_ref, dispatch.call.call_ref),
+                )
+            raise
         self._check_dispatch(job)
 
     def _check_dispatch(self, job: RuntimeJob) -> None:
@@ -190,7 +196,7 @@ class RuntimeEngine:
                 raise RuntimeJobClosed("runtime_root_closed")
             proposed = operation(self.snapshot)
             try:
-                await self.journal.save(proposed, event)
+                await self.journal.save(proposed, event, expected=self.snapshot)
             except (RuntimeExecutionInterrupted, asyncio.CancelledError) as error:
                 self._interrupt(error)
                 raise
@@ -361,13 +367,10 @@ class RuntimeEngine:
                 )
                 return
             incomplete = next((record for record in job.calls if record.result is None), None)
-            retry_safe = False
-            if incomplete is not None and incomplete.retry_safe:
-                spec = self._selected(job, incomplete)
-                retry_safe = spec is not None and spec.retry_safe(
-                    incomplete.call.arguments_json, operation_id=incomplete.operation_id,
-                )
-            if incomplete is not None and incomplete.attempts and not retry_safe:
+            selected = self._selected(job, incomplete) if incomplete is not None else None
+            retry_safe = (incomplete is not None and incomplete.retry_safe and selected is not None
+                          and selected.retry_safe(incomplete.call.arguments_json, operation_id=incomplete.operation_id))
+            if incomplete is not None and incomplete.unresolved and not retry_safe:
                 await self._block_unknown(reference, incomplete)
                 return
             if restoring:
@@ -376,8 +379,11 @@ class RuntimeEngine:
                     if child.parent_ref == reference and child.status is JobStatus.RUNNING:
                         self._start_worker(child.job_ref)
             if incomplete is not None:
-                await self._call(reference, incomplete, retry_safe=retry_safe)
+                await self._call(job, incomplete, selected, retry_safe=retry_safe)
                 continue
+            if self.model is None:
+                # 宿主的成功回执必须已携带终态。拒绝或缺失终态时不能合成成功。
+                raise RuntimeExecutionInterrupted("tool_not_completed")
             if job.incomplete_output:
                 await self._job_change(reference, record_truncation, RuntimeEvent("model_incomplete", reference))
                 continue
@@ -390,9 +396,9 @@ class RuntimeEngine:
                     RuntimeEvent(event, reference, payload_json=result.record_json),
                 )
                 continue
-            await self._model_turn(job)
+            await self._model_turn(job, self.model)
 
-    async def _model_turn(self, job: RuntimeJob) -> None:
+    async def _model_turn(self, job: RuntimeJob, model: ModelPort) -> None:
         """预检通过才登记额度。通过本轮协议检查后，完整响应才能成为下一批执行计划。"""
         reference = job.job_ref
         selected = self._definitions(job)
@@ -405,7 +411,7 @@ class RuntimeEngine:
         while True:
             request = projection.request
             try:
-                self.model.validate_request(request)
+                model.validate_request(request)
                 break
             except ModelInputTooLarge as error:
                 compacted = projection.compact(job, tools, context, error.capacity)
@@ -426,7 +432,7 @@ class RuntimeEngine:
             if selected != self._definitions(job):
                 raise ModelRequestChanged("tool_selection_changed")
             with bind_model_content(partial(self._receive_content, job)):
-                turn = await self.model.generate_turn(request)
+                turn = await model.generate_turn(request)
             if turn.message.tool_calls and turn.finish_reason != "stop":
                 raise ModelUnavailable("model_result_unknown")
             calls = plan_calls(job, request, turn.message.tool_calls, selected)
@@ -489,14 +495,9 @@ class RuntimeEngine:
         """选择可派发的工具规格，投影器按是否有折叠回执决定是否向模型列出历史回读工具。"""
         if job.response_context_json is not None:
             return ()
-        selected: list[ToolSpec] = []
-        for offered in self.tools.definitions(job):
-            registered = self._host_specs.get(offered.tool_ref)
-            if registered is None:
-                continue
-            scoped = registered.select(offered, child=job.parent_ref is not None)
-            if scoped is not None:
-                selected.append(scoped)
+        selected = self._dispatcher.host_definitions(job)
+        if self.model is None:
+            return tuple(selected)
         if (
             job.depth < self.snapshot.limits.delegation_depth
             and self.snapshot.delegations < self.snapshot.limits.delegations
@@ -505,11 +506,6 @@ class RuntimeEngine:
         if any(child.parent_ref == job.job_ref for child in self.snapshot.jobs):
             selected.extend((_READ, _WAIT))
         return (*selected, _CONTEXT)
-
-    async def _select_tool(self, job: RuntimeJob, record: CallRecord) -> ToolSpec | None:
-        """异步核权返回后使用最新的工具范围。"""
-        await self._authorize(job)
-        return self._selected(job, record)
 
     def _selected(self, job: RuntimeJob, record: CallRecord) -> ToolSpec | None:
         """恢复已登记的委派不占用新名额。其他操作需要仍在可用范围内。"""
@@ -524,8 +520,32 @@ class RuntimeEngine:
         return next((job for job in self.snapshot.jobs
                      if job.parent_ref == parent.job_ref and job.created_by_call_ref == execution_ref), None)
 
-    async def _call(self, reference: str, record: CallRecord, *, retry_safe: bool) -> None:
-        """每次尝试分别登记，安全重试沿用原执行标识。"""
+    async def _reject(self, job: RuntimeJob, record: CallRecord, issue: Rejection, *,
+                      started: CallRecord | None = None) -> None:
+        """本次拒绝不能替代未决的旧回执。登记前拒绝则一次提交回执和额度。"""
+        current = started or record
+        if record.unresolved:
+            await self._block_unknown(job.job_ref, current)
+            return
+        result = self._dispatcher.reject(job, record.call, issue)
+        if not result.rejected:
+            raise ValueError("tool_rejection_required")
+        await self._job_change(
+            job.job_ref, partial(replace_call, previous=current, updated=replace(current, result=result)),
+            RuntimeEvent("tool_rejected", job.job_ref, record.call.call_ref, result.record_json),
+            counter="tool_calls" if started is None else None,
+        )
+
+    async def _call(self, job: RuntimeJob, record: CallRecord, selected: ToolSpec | None, *, retry_safe: bool) -> None:
+        """先校验当前输入，再登记可执行的尝试。提交期间权限或目录仍可能变化。"""
+        reference = job.job_ref
+        prepared = await self._dispatcher.prepare(record, selected)
+        await self._authorize(job)
+        if self._selected(job, record) != selected:
+            prepared = None
+        if not isinstance(prepared, ToolBinding):
+            await self._reject(job, record, prepared)
+            return
         call = record.call
         started = replace(record, attempts=record.attempts + 1,
                           execution_ref=record.execution_ref or "call_" + uuid4().hex,
@@ -536,29 +556,19 @@ class RuntimeEngine:
             counter="tool_calls",
         )
         job = self.snapshot.job(reference)
-        try:
-            result = await self._dispatcher.execute(job, started)
-        except RetryNotDispatched:
-            await self._block_unknown(reference, started)
+        await self._authorize(job, dispatch=None if record.unresolved else started)
+        current = self._selected(job, started)
+        binding = self._dispatcher.resolve(started, current) if current == selected else None
+        if not isinstance(binding, ToolBinding):
+            await self._reject(job, record, binding, started=started)
             return
+        # 处理器自身抛出的权限错误也可能发生在写入之后，必须保留未决记录。
+        result = await binding.execute(job, call)
         await self._authorize(self.snapshot.job(reference))
         await self._job_change(
             reference, partial(replace_call, previous=started, updated=replace(started, result=result)),
             RuntimeEvent("tool_completed", reference, call.call_ref, result.record_json),
         )
-
-    def _invalid_arguments(self, job: RuntimeJob, call: ToolCall,
-                           issues: tuple[ToolArgumentIssue, ...]) -> ToolResult:
-        """编排工具参数错误返回固定提示。业务与任务控制工具的拒绝交给应用解释并登记收据。"""
-        messages = {
-            _DELEGATE.tool_ref: "委派参数或深度不符合允许范围。",
-            _READ.tool_ref: "该子任务引用不属于当前任务。",
-            _WAIT.tool_ref: "该子任务引用不属于当前任务。",
-            _CONTEXT.tool_ref: "上下文索引或分页参数不符合当前范围。",
-        }
-        if call.tool_ref in messages:
-            return ToolResult(messages[call.tool_ref], rejected=True)
-        return self.tools.invalid_arguments(job, call, issues)
 
     async def _read_context(self, job: RuntimeJob, call: ToolCall) -> ToolResult:
         """只读取当前任务原上下文。身份由 _call 前后核对，分页不续长截止或发放额度。"""

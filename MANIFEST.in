@@ -1,5 +1,7 @@
 include README.md README.zh-CN.md PYPI.md
 include CHANGELOG.md CONTRIBUTING.md SECURITY.md RELEASING.md
-include docs/*.md docs/*.svg
+include docs/*.md docs/*.svg docs/*.gif
 include examples/*.py
 include scripts/*.py
+recursive-include integrations *.py *.md *.toml LICENSE MANIFEST.in
+include community/*.md

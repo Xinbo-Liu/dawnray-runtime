@@ -1,5 +1,6 @@
 """校验同一组发行文件，在临时环境中离线安装 wheel 并执行源码发行包内的测试和示例。"""
 
+import argparse
 import hashlib
 import re
 import subprocess
@@ -51,7 +52,8 @@ def checked_source(root: Path, source: Path, prefix: str) -> dict[str, bytes]:
     return files
 
 
-def check_metadata(raw: bytes, files: dict[str, bytes], kind: str) -> dict[str, str]:
+def check_metadata(raw: bytes, files: dict[str, bytes], kind: str, *,
+                   adapter_version: str | None = None) -> dict[str, str]:
     """按已核对的源码校验发行元数据，返回供两种发行包交叉检查的项目链接。"""
     project = tomllib.loads(files["pyproject.toml"].decode("utf-8"))["project"]
     metadata = BytesParser(policy=default).parsebytes(raw)
@@ -63,7 +65,14 @@ def check_metadata(raw: bytes, files: dict[str, bytes], kind: str) -> dict[str, 
         "License-Expression": project["license"],
         "Description-Content-Type": "text/markdown",
     }
-    if (metadata.defects or metadata.get_all("Requires-Dist") or project.get("dependencies")
+    dependencies = project.get("dependencies", [])
+    if adapter_version is not None:
+        if (project["name"] != "langchain-dawnray" or project["version"] != adapter_version
+                or f"dawnray-runtime=={adapter_version}" not in dependencies):
+            raise ValueError("adapter version mismatch")
+    elif dependencies:
+        raise ValueError(f"unexpected {kind} metadata")
+    if (metadata.defects or sorted(metadata.get_all("Requires-Dist", [])) != sorted(dependencies)
             or project["license"] != "MIT"):
         raise ValueError(f"unexpected {kind} metadata")
     for name, expected in fields.items():
@@ -89,7 +98,8 @@ def check_metadata(raw: bytes, files: dict[str, bytes], kind: str) -> dict[str, 
     return links
 
 
-def check_sdist(source: Path, files: dict[str, bytes], links: dict[str, str]) -> None:
+def check_sdist(source: Path, files: dict[str, bytes], links: dict[str, str], *,
+                adapter_version: str | None = None) -> None:
     """核对发行源码全量内容，仅豁免构建工具生成的文件及公开构建追加的链接。"""
     expected = {name: data for name, data in files.items() if not name.startswith(".")}
     paths = {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file()}
@@ -107,7 +117,7 @@ def check_sdist(source: Path, files: dict[str, bytes], links: dict[str, str]) ->
             continue
         raise ValueError(f"sdist mismatch: {path}")
     info = source / "PKG-INFO"
-    if not info.is_file() or check_metadata(info.read_bytes(), files, "sdist") != links:
+    if not info.is_file() or check_metadata(info.read_bytes(), files, "sdist", adapter_version=adapter_version) != links:
         raise ValueError("sdist mismatch: PKG-INFO or project links")
 
 
@@ -149,23 +159,57 @@ def check_files(dist: Path, name: str, version: str) -> tuple[Path, Path, dict[s
     return wheel, sdist, files, links
 
 
+def extract_sdist(sdist: Path, temp: Path, prefix: str) -> Path:
+    """只解包当前发行版本下的普通文件和目录。"""
+    with tarfile.open(sdist) as archive:
+        members = archive.getmembers()
+        if len({item.name for item in members}) != len(members) or any(
+            not (item.isfile() or item.isdir()) or item.name.split("/")[0] != prefix
+            or ".." in item.name.split("/") or "\\" in item.name for item in members
+        ):
+            raise ValueError("invalid sdist archive")
+        archive.extractall(temp, filter="data")
+    return temp / prefix
+
+
+def check_adapter(dist: Path, version: str, files: dict[str, bytes], temp: Path) -> tuple[Path, Path]:
+    """安装前交叉核对适配产物、核心版本和同一源码归档中的适配代码。"""
+    prefix = f"langchain_dawnray-{version}"
+    sdist = dist / f"{prefix}.tar.gz"
+    wheel = dist / f"{prefix}-py3-none-any.whl"
+    manifest = dist / "LANGCHAIN-SHA256SUMS.txt"
+    if set(dist.iterdir()) != {wheel, sdist, manifest}:
+        raise ValueError("unexpected adapter artifacts")
+    actual = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in (sdist, wheel)]
+    if manifest.read_text(encoding="ascii").splitlines() != actual:
+        raise ValueError("adapter checksum mismatch")
+    folder = "integrations/langchain/"
+    sources = {name.removeprefix(folder): data for name, data in files.items() if name.startswith(folder)}
+    with zipfile.ZipFile(wheel) as archive:
+        info = f"{prefix}.dist-info"
+        if ({p.split("/")[0] for p in archive.namelist()} != {"langchain_dawnray", info}
+                or archive.namelist().count(f"{info}/METADATA") != 1
+                or archive.read(f"{info}/licenses/LICENSE") != sources["LICENSE"]):
+            raise ValueError("unexpected adapter wheel contents")
+        check_wheel_source(archive, "langchain_dawnray", sources)
+        links = check_metadata(archive.read(f"{info}/METADATA"), sources, "wheel", adapter_version=version)
+    source = extract_sdist(sdist, temp, prefix)
+    check_sdist(source, sources, links, adapter_version=version)
+    return wheel, source
+
+
 def main() -> None:
     """测试包内文档示例，避免源码目录或开发环境影响安装结果。"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adapter-dir", type=Path, help="Also check the adapter and install framework dependencies")
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     name, version = project["name"], project["version"]
     wheel, sdist, files, links = check_files(root / "dist", name, version)
     with TemporaryDirectory() as directory:
         temp = Path(directory)
-        source = temp / f"{name.replace('-', '_')}-{version}"
-        with tarfile.open(sdist) as archive:
-            members = archive.getmembers()
-            if len({item.name for item in members}) != len(members) or any(
-                not (item.isfile() or item.isdir()) or item.name.split("/")[0] != source.name
-                or ".." in item.name.split("/") or "\\" in item.name for item in members
-            ):
-                raise ValueError("invalid sdist archive")
-            archive.extractall(temp, filter="data")
+        source = extract_sdist(sdist, temp, f"{name.replace('-', '_')}-{version}")
         check_sdist(source, files, links)
         tests = source / "tests"
         examples = sorted((source / "examples").glob("0*.py"))
@@ -193,6 +237,14 @@ def main() -> None:
                 raise ValueError(f"missing Python example in {doc}")
             print(doc, flush=True)
             run("-c", "\n".join(snippets))
+
+        if args.adapter_dir:
+            adapter, checkout = check_adapter(args.adapter_dir.resolve(), version, files, temp)
+            print("Installing the verified adapter and testing graph recovery", flush=True)
+            run("-m", "pip", "install", str(wheel), str(adapter), "langgraph-checkpoint-sqlite>=3.2,<4")
+            run("-m", "pip", "check")
+            run("-m", "unittest", "discover", "-s", str(checkout / "tests"))
+            run(str(checkout / "examples/disk_recovery.py"))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 
 from dawnray_runtime.catalog import FlatToolCatalog
+from dawnray_runtime.errors import RuntimeExecutionInterrupted
 from dawnray_runtime.context import ModelRequestContext
 from dawnray_runtime.native_model import (
     MessageRole,
@@ -48,8 +49,11 @@ class MemoryJournal:
 
     latest: RuntimeSnapshot | None = None
 
-    async def save(self, snapshot: RuntimeSnapshot, event: RuntimeEvent) -> None:
+    async def save(self, snapshot: RuntimeSnapshot, event: RuntimeEvent, *,
+                   expected: RuntimeSnapshot | None = None) -> None:
         """用本次提交替换上一份快照，事件不单独存储。"""
+        if self.latest is not None and self.latest != expected:
+            raise RuntimeExecutionInterrupted("journal_stale_writer")
         self.latest = snapshot
 
 
@@ -63,11 +67,11 @@ class AllowAllAccess:
 class LocalTools:
     """注册本地工具并接收最终文本。新增工具时实现 execute。"""
 
-    def __init__(self, *specs: ToolSpec) -> None:
+    def __init__(self, *specs: ToolSpec, validate: Callable[[], None] | None = None) -> None:
         """将业务工具与内置工具编入同一目录，业务调用统一交给 execute。"""
         self.specs = specs
         self.catalog = FlatToolCatalog((*AGENT_TOOL_SPECS, *specs))
-        self.bindings = tuple(ToolBinding(spec.tool_ref, self.execute) for spec in specs)
+        self.bindings = tuple(ToolBinding(spec.tool_ref, self.execute, validate) for spec in specs)
 
     def definitions(self, job: RuntimeJob) -> tuple[ToolSpec, ...]:
         """按登记顺序开放本地工具，子类可按任务缩小操作范围。"""
