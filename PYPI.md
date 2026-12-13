@@ -4,6 +4,22 @@ Dawnray records a tool call before dispatch. After a worker restart, reuse a sav
 
 Python 3.12+ · Standard library only · MIT · Beta
 
+## Installation
+
+Install [Dawnray Runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) in a Python 3.12+ virtual environment. The import name is `dawnray_runtime`.
+
+```sh
+python -m pip install dawnray-runtime==0.1.0b2
+```
+
+For LangChain or LangGraph, install [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/) instead. Pip installs the matching runtime and framework dependencies.
+
+```sh
+python -m pip install langchain-dawnray==0.1.0b2
+```
+
+[Current integration guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.md) · [简体中文](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.zh-CN.md) · [Beta 2 release files](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2)
+
 ## Use an existing tool
 
 The host chooses a durable business key. In this example two deliveries return the same receipt after a single read. In an application, keep the journal on persistent storage and use one active worker per operation.
@@ -38,7 +54,7 @@ with TemporaryDirectory() as folder:
 
 For a new business action choose a new key. Use the same scope, key, tool and arguments when recovering an unfinished action. Supply an async `authorize` callback to check current access and enforce permissions on the resource.
 
-The optional `langchain-dawnray` package lets existing graphs keep their checkpointer. Choose `DawnrayToolNode` for ordered calls or `RecoveryMiddleware` for independent calls. Install the matching wheels together or use `python -m pip install . ./integrations/langchain` from a source checkout.
+The optional `langchain-dawnray` package lets existing graphs keep their checkpointer. Choose `DawnrayToolNode` for ordered calls or `RecoveryMiddleware` for independent calls.
 
 ## Choosing when to retry
 
@@ -63,4 +79,4 @@ If an uncertain write blocks, a trusted read-only callback can return the origin
 
 ## Versions
 
-Beta versions have a suffix such as `b1`. Stable versions use three numbers, such as `1.2.0`. Each source distribution includes the changelog for that version.
+Beta 2 (`0.1.0b2`) is the first Dawnray release on PyPI. See the [changelog](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/CHANGELOG.md) for snapshot and journal changes before upgrading.

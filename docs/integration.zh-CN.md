@@ -6,10 +6,43 @@
 
 ## 安装
 
-请在虚拟环境中使用 Python 3.12 或更高版本。指南、源码和安装包应属于同一版本。恢复已有任务时，请沿用保存快照时的 Dawnray 版本。
+请在虚拟环境中使用 Python 3.12 或更高版本。本指南的代码只用到[核心包](https://pypi.org/project/dawnray-runtime/0.1.0b2/)。从 PyPI 安装 Beta 2 后，使用 `dawnray_runtime` 导入。
 
-- **从源码安装**　在源码根目录执行 `python -m pip install .`。构建需要 `setuptools>=77`，pip 可能联网下载。
-- **离线安装**　把 `PATH_TO_WHEEL` 换成本地 wheel 文件的路径，执行 `python -m pip install --no-index --no-deps PATH_TO_WHEEL`。
+```sh
+python -m pip install dawnray-runtime==0.1.0b2
+```
+
+如果要接入已有的 LangChain 智能体或 LangGraph 工作流，直接安装[适配器](https://pypi.org/project/langchain-dawnray/0.1.0b2/)即可。pip 会一并安装同版核心包。从 `langchain_dawnray` 导入[工具节点](../integrations/langchain/README.md)，从 `langchain_dawnray.middleware` 导入[中间件](../integrations/langchain/middleware.md)。
+
+```sh
+python -m pip install langchain-dawnray==0.1.0b2
+```
+
+### 离线安装
+
+从 [Beta 2 发布页](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2)下载核心包的 wheel 和 `SHA256SUMS.txt`。核对 wheel 的 SHA-256 与清单中的对应值一致后，在下载目录运行以下命令。
+
+```sh
+python -m pip install --no-index --no-deps ./dawnray_runtime-0.1.0b2-py3-none-any.whl
+```
+
+离线接入 **LangChain 或 LangGraph** 时，请在能联网的机器上新建一个空目录，用以下命令把适配器、同版核心包和框架依赖一并下载到 `wheelhouse`。这台机器的操作系统、处理器架构和 Python 版本应与目标机器一致。
+
+```sh
+python -m pip download --only-binary=:all: --dest ./wheelhouse langchain-dawnray==0.1.0b2
+```
+
+将整个 `wheelhouse` 目录复制到目标机器。用同一发布页的 `SHA256SUMS.txt` 和 `LANGCHAIN-SHA256SUMS.txt` 分别核对核心包和适配器的 wheel，然后在 `wheelhouse` 的上级目录执行以下命令。
+
+```sh
+python -m pip install --no-index --find-links ./wheelhouse langchain-dawnray==0.1.0b2
+```
+
+### 从源码安装
+
+下文引用的脚本和测试都在[源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip)中。解压后进入包含 `pyproject.toml` 的项目根目录。只构建核心包时运行 `python -m pip install .`，同时构建核心包和适配器时运行 `python -m pip install . ./integrations/langchain`。两个包的构建都需要 `setuptools>=77`。pip 可能联网下载构建工具和框架依赖。
+
+恢复未完成的任务时，请沿用保存快照时的版本。新任务可以使用升级后的版本。
 
 ## 接入代码审查工具
 

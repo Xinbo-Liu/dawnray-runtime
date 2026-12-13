@@ -6,20 +6,20 @@ Keep both call IDs for matching requests to replies. Separately, let the applica
 
 The [OpenAI Agents SDK example](../integrations/openai/demo.py) runs two local model responses through the SDK runner. Each response requests the same tool with a distinct call ID. The host binds both requests to `pr-42/tests/revision-1` in the same scope. The handler reads the CI result once.
 
-Run from the repository root in a fresh Python 3.12 environment. The default command uses no credentials.
+Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the demo. Run the commands from its root in a fresh Python 3.12 environment. The default command uses no credentials.
 
 ```sh
-python -m pip install . "openai-agents~=0.27.0" "pydantic>=2.12,<3"
+python -m pip install dawnray-runtime==0.1.0b2 "openai-agents~=0.27.0" "pydantic>=2.12,<3"
 python integrations/openai/demo.py
 ```
 
 Keep three identities separate when applying this pattern to writes.
 
-| Identity | Owner | Purpose |
-| --- | --- | --- |
-| Business key and scope | Application | Identify one intended action within a tenant and service |
-| Tool call ID | Model or framework | Pair each tool request and reply |
-| Execution reference | Dawnray | Carry the same identity to the service on a retry or lookup |
+| Identity               | Owner              | Purpose                                                     |
+|------------------------|--------------------|-------------------------------------------------------------|
+| Business key and scope | Application        | Identify one intended action within a tenant and service    |
+| Tool call ID           | Model or framework | Pair each tool request and reply                            |
+| Execution reference    | Dawnray            | Carry the same identity to the service on a retry or lookup |
 
 The [CrewAI example](../integrations/crewai/demo.py) illustrates the other half of the contract. After losing a reply, the host recreates the tool with the same key. The service uses the execution reference to identify the original comment. Neither side needs the model to remember a database ID.
 

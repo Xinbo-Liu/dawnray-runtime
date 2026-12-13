@@ -1,20 +1,20 @@
 # langchain-dawnray
 
-Run a model's tool calls in order inside an existing LangGraph graph. If a worker stops after a comment is posted but before the reply is saved, keep later calls pending until the comment can be verified. The graph keeps its own checkpointer, model and routing.
+Recover interrupted tool calls in LangGraph and LangChain. Use `DawnrayToolNode` when a later call needs an earlier result, such as the ID of a posted comment. Use `RecoveryMiddleware` with `create_agent` when calls can run independently. Both use your existing graph checkpointer and a Dawnray journal.
 
 Python 3.12+ · MIT · Beta
 
 ## Installation
 
-From a GitHub release that includes both wheels, download the matching `dawnray_runtime` and `langchain_dawnray` files. Pass both file paths to `python -m pip install` in a fresh environment. Pip resolves the framework dependencies. For versions available on PyPI, `python -m pip install --pre langchain-dawnray` also installs the matching runtime.
-
-To install from a source checkout, run this command at the repository root.
+Install [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/) from PyPI in a fresh virtual environment.
 
 ```sh
-python -m pip install . ./integrations/langchain
+python -m pip install langchain-dawnray==0.1.0b2
 ```
 
-The source distribution also includes a cross-process example in `examples/disk_recovery.py` and a guide to independent calls in `middleware.md`. For independent calls inside `create_agent`, import `RecoveryMiddleware` from `langchain_dawnray.middleware`. Other calls in the same batch may run in parallel. Choose the serial node below when later calls must wait.
+Pip installs [dawnray-runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) at the same version, LangChain `>=1.6,<2` and LangGraph `>=1.3,<2`. Import the node from `langchain_dawnray` and the middleware from `langchain_dawnray.middleware`.
+
+[Current middleware guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/integrations/langchain/middleware.md) · [Cross-process example](https://github.com/Xinbo-Liu/dawnray-runtime/blob/v0.1.0b2/integrations/langchain/examples/disk_recovery.py) · [Source and checksums](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2)
 
 ## Add the node
 
@@ -81,7 +81,13 @@ The adapter requires a checkpointer and a nonempty thread ID. Pass only model-vi
 - Use a single active owner per operation. Restrict access to the journal, which stores private arguments, replies and artifacts. A provider may complete a request even after an interrupt.
 - Use a mapping state ending in a persisted `AIMessage` in `messages`. The adapter supports registered tools returning a single successful JSON-compatible `ToolMessage`, including plain functions converted by LangGraph. Route tools that return graph commands, signal errors as results or raise their own interrupts through a separate node. Keep retries outside protected tools.
 
+## Working from a checkout
+
+To build both packages from the [repository](https://github.com/Xinbo-Liu/dawnray-runtime) root, run `python -m pip install . ./integrations/langchain`. The adapter source distribution includes `middleware.md` and `examples/disk_recovery.py`. The cross-process example also needs `langgraph-checkpoint-sqlite>=3.2,<4`.
+
 ## 中文说明
+
+在 Python 3.12 或更高版本的虚拟环境中运行 `python -m pip install langchain-dawnray==0.1.0b2`。pip 会自动安装同版核心包、LangChain 和 LangGraph。工具调用有先后依赖时使用 `DawnrayToolNode`，相互独立的调用可以通过 `RecoveryMiddleware` 并行处理。
 
 计划只携带模型可见的参数。每次准备执行工具时，节点和中间件都会用工具原有的 Pydantic 模型校验参数。即使沿用同一业务键，调用编号、图状态、存储或运行上下文也取自本次请求。读取或核实已有结果时跳过这一步。框架实际调用工具时还会校验一次，因此校验器应避免产生副作用。
 

@@ -1,9 +1,9 @@
 # MCP client
 
-In a fresh Python 3.12 environment, run from the repository root.
+Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the demo script. From its root, install the packages from PyPI and run the demo in a fresh Python 3.12 environment.
 
 ```sh
-python -m pip install . "mcp>=2.3,<3"
+python -m pip install dawnray-runtime==0.1.0b2 "mcp>=2.3,<3"
 python integrations/mcp/demo.py
 ```
 

@@ -4,12 +4,21 @@ A useful change description connects a goal to observable behavior. For recovery
 
 ## Local checks
 
-Use Python 3.12 or later in a clean checkout. Set `PYTHONPATH` to `src` with `export PYTHONPATH=src` in Bash or zsh, or `$env:PYTHONPATH = "src"` in PowerShell. The same commands then work in either shell.
+For the published packages, see [installation](README.md#installation). To test local changes, start in the repository root with a fresh Python 3.12+ virtual environment. Install the checkout in editable mode.
 
 ```sh
+python -m pip install -e .
 python -m unittest discover -s tests
 python examples/03_crash_recovery.py
 python examples/06_idempotent_retry.py
+```
+
+For changes to the adapter, install both local projects in the same environment. The final command runs the cross-process example with its optional checkpoint backend.
+
+```sh
+python -m pip install -e . -e ./integrations/langchain "langgraph-checkpoint-sqlite>=3.2,<4"
+python -m unittest discover -s integrations/langchain/tests
+python integrations/langchain/examples/disk_recovery.py
 ```
 
 ## Pull requests
@@ -17,11 +26,11 @@ python examples/06_idempotent_retry.py
 - Base public contributions on `main` and mention the version you tested. Maintainers review changes with the development branch and include accepted work in a scheduled Beta or stable release. Release notes credit contributors.
 - Describe the change and the checks you ran. Use synthetic inputs for reproductions.
 - For recovery changes, serialize and reload a snapshot in a test. Check the recorded attempts, actual tool invocations, saved result and job status.
-- Keep the [English](README.md) and [Chinese](README.zh-CN.md) READMEs, both integration guides, the [package description](PYPI.md) and the [changelog](CHANGELOG.md) consistent with changes to the API or runtime behavior.
+- Keep the [English](README.md) and [Chinese](README.zh-CN.md) READMEs, both integration guides, the [runtime](PYPI.md) and [adapter](integrations/langchain/README.md) package descriptions and the [changelog](CHANGELOG.md) consistent with the APIs and installation commands. Use the [release checklist](RELEASING.md#prepare-a-version) for version updates.
 - The runtime uses the standard library. Type checking and packaging tools run in the development environment.
 
 CI builds the core and adapter from one Git tree. Linux, Windows and macOS verify the same files. Each system checks the core offline, including the restart scenarios, examples and documentation snippets, then installs the adapter and runs framework tests and a cross-process graph. The [release guide](RELEASING.md) describes the same checks for a local build.
 
 ## Integration feedback
 
-The [roadmap](docs/roadmap.md) lists the practical questions behind each trial. Use the Integration feedback form for setup friction or a redacted example. Use the bug form for a specific regression. If you contribute an adapter, include one replay against a provider that can record a write before losing the reply. For the optional LangChain package, follow its [installation instructions](integrations/langchain/README.md) and run `python -m unittest discover -s integrations/langchain/tests`.
+The [roadmap](docs/roadmap.md) lists the practical questions behind each trial. Use the Integration feedback form for setup friction or a redacted example. Use the bug form for a specific regression. If you contribute an adapter, include one replay against a provider that can record a write before losing the reply.

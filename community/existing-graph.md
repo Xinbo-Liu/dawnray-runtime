@@ -22,10 +22,10 @@ The first exception reaches the application. Once the original worker stops, res
 
 ## Run the two integrations
 
-From a checkout in a fresh Python 3.12 environment, run the offline examples in the test suite.
+Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the test suite. From its root, install the adapter in a fresh Python 3.12 environment and run the local examples.
 
 ```sh
-python -m pip install . ./integrations/langchain
+python -m pip install langchain-dawnray==0.1.0b2
 python -m unittest discover -s integrations/langchain/tests -v
 ```
 

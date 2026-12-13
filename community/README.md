@@ -1,6 +1,6 @@
 # Field notes on recovering tool calls
 
-Each article includes a reproducible experiment and a Chinese summary. The examples use local data and run without paid API calls.
+Each article includes a reproducible experiment and a Chinese summary. The examples use local data and run without paid API calls. Install the packages from [PyPI](../README.md#installation) as shown in each article. The scripts and tests are in the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip). Run the commands from its extracted root.
 
 | Question                                                              | Experiment                                                 |
 |-----------------------------------------------------------------------|------------------------------------------------------------|
@@ -22,6 +22,8 @@ Use the [restart replay](../docs/restart.gif) and [method](../docs/experiment.md
 For the [LangChain community](https://www.langchain.com/join-community), use the designated Slack channel for project announcements. Keep [forum discussions](https://forum.langchain.com/guidelines) focused on the technical question. For a Show HN or Reddit demo, share a runnable public checkout, disclose authorship and follow the community's posting rules. Link only public, released versions.
 
 ## 中文实验导读
+
+各篇文章的命令会从 [PyPI](../README.zh-CN.md#安装) 安装所需的包。脚本和测试文件在 [Beta 2 源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip)中，解压后请在项目根目录运行。
 
 可以从[进程退出对照实验](worker-exit.md)开始，接着看[检查点与幂等键](retries-and-checkpoints.md)、[业务身份](operation-identity.md)和[原图接入](existing-graph.md)。另有 [MCP](../integrations/mcp/README.md)、[OpenAI Agents SDK](../integrations/openai/README.md)、[CrewAI](../integrations/crewai/README.md) 及[本地 Qwen](../integrations/qwen/README.md) 的接入示例。行业案例包括[研究报告](../docs/research.md)和[支付超时](payment-timeout.md)。
 

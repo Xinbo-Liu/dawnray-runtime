@@ -6,10 +6,43 @@ How many tests passed on this pull request (PR)? Give an agent read-only access 
 
 ## Installation
 
-Use Python 3.12 or later in a virtual environment. Choose the guide, source and wheel from the same version. To resume a task, keep the version that saved its snapshot.
+Use a virtual environment with Python 3.12 or later. The code in this guide uses only the [core runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/). Install Beta 2 from PyPI and import it as `dawnray_runtime`.
 
-- **From source** — Run `python -m pip install .` from the source root. The build needs `setuptools>=77`, which pip may download.
-- **From a wheel** — Replace `PATH_TO_WHEEL` with the local file path in `python -m pip install --no-index --no-deps PATH_TO_WHEEL`. This works offline.
+```sh
+python -m pip install dawnray-runtime==0.1.0b2
+```
+
+For an existing LangChain agent or LangGraph graph, install [the adapter](https://pypi.org/project/langchain-dawnray/0.1.0b2/) instead. It includes the matching runtime as a dependency. Import the [node](../integrations/langchain/README.md) from `langchain_dawnray` and the [middleware](../integrations/langchain/middleware.md) from `langchain_dawnray.middleware`.
+
+```sh
+python -m pip install langchain-dawnray==0.1.0b2
+```
+
+### Offline installation
+
+Download the core wheel and `SHA256SUMS.txt` from the [Beta 2 release](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2). Compare the wheel's SHA-256 digest with its entry in the file, then run this command in the download directory.
+
+```sh
+python -m pip install --no-index --no-deps ./dawnray_runtime-0.1.0b2-py3-none-any.whl
+```
+
+For an offline **LangChain or LangGraph** installation, prepare a directory of wheels on a connected machine with the same operating system, architecture and Python version as the target. Use a new directory so it contains only the selected packages and their dependencies.
+
+```sh
+python -m pip download --only-binary=:all: --dest ./wheelhouse langchain-dawnray==0.1.0b2
+```
+
+Copy the entire `wheelhouse` directory to the target. Check the two Dawnray wheels against `SHA256SUMS.txt` and `LANGCHAIN-SHA256SUMS.txt` from the same release. From the parent of `wheelhouse`, run the following command.
+
+```sh
+python -m pip install --no-index --find-links ./wheelhouse langchain-dawnray==0.1.0b2
+```
+
+### From source
+
+The [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) contains the scripts and tests referenced below. Extract it and open the directory containing `pyproject.toml`. To build the core locally, run `python -m pip install .` there. To build both packages, run `python -m pip install . ./integrations/langchain`. Both builds require `setuptools>=77`. Pip may download the build tools and any framework dependencies.
+
+Resume unfinished tasks with the version that saved their snapshots. Start new tasks on the upgraded version.
 
 ## Connect a code review tool
 

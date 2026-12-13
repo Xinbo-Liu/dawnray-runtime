@@ -2,7 +2,7 @@
 
 ## 0.1.0b2 · Beta
 
-Use `ToolExecutor` to protect an existing Python operation or `SQLiteJournal` to resume an agent on one machine. The optional `langchain-dawnray` package includes an async LangGraph node and LangChain middleware. The source distribution includes offline fault experiments and examples for MCP, OpenAI Agents SDK, CrewAI and local Qwen inference.
+Use `ToolExecutor` to protect an existing Python operation or `SQLiteJournal` to resume an agent on one machine. The optional `langchain-dawnray` package includes an async LangGraph node and LangChain middleware. The runtime source distribution includes offline fault experiments and examples for MCP, OpenAI Agents SDK, CrewAI and local Qwen inference.
 
 The serial node checks the tool name and call ID before accepting a receipt. Both the node and middleware require a graph checkpointer. Each new attempt uses the tool's original Pydantic validators with the current injected arguments. Reading or verifying a saved result skips this input check.
 
@@ -10,7 +10,7 @@ The runtime checks each planned operation before recording an attempt. Unavailab
 
 Model-driven tasks keep their execution mode across restarts. A recovered native tool result preserves its terminal state or response context. A failed authorization check before dispatch leaves earlier unresolved attempts intact. The original deadline covers verification and the wait for the journal commit. A saved receipt remains available for an authorized read after a timeout.
 
-GitHub release assets include matching runtime and adapter wheels, source distributions and separate checksum files. Install the two wheel paths together for LangGraph or LangChain.
+Beta 2 is the first release on PyPI for both [dawnray-runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) and [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/). Install the adapter to get the matching runtime automatically. The wheels and source distributions on PyPI match the [GitHub release](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2), which also provides a source ZIP, `SHA256SUMS.txt` and `LANGCHAIN-SHA256SUMS.txt`.
 
 A trusted application can reconcile a blocked tool attempt with an external receipt or proof of non-execution. A negative confirmation permits one new attempt under the original limits. Finish open tasks with the build that saved them before upgrading. The new snapshot format records the origin of the execution plan. Custom journals must accept `save(snapshot, event, *, expected=None)` and reject a stale predecessor in the commit transaction.
 

@@ -1,18 +1,18 @@
 # Recover a quarterly research report
 
-Run the [offline example](../examples/08_research.py) from the repository root in a fresh Python 3.12 environment. No model or credentials are needed.
+Run the [offline example](../examples/08_research.py) in a fresh Python 3.12 environment from the root of the extracted [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip). No model or credentials are needed.
 
 ```sh
-python -m pip install .
+python -m pip install dawnray-runtime==0.1.0b2
 python examples/08_research.py
 ```
 
 Two fictional statements use the same units. Gross margin is revenue minus cost, divided by revenue.
 
 | Period | Revenue | Cost | Gross margin |
-| --- | ---: | ---: | ---: |
-| Q1 | 120 | 84 | 30% |
-| Q2 | 150 | 96 | 36% |
+|--------|--------:|-----:|-------------:|
+| Q1     |     120 |   84 |          30% |
+| Q2     |     150 |   96 |          36% |
 
 Revenue grew by 25%. Gross margin increased by 6 percentage points.
 
@@ -22,7 +22,7 @@ This example reopens the SQLite journal within one process. The input version st
 
 ## 恢复季度研究报告
 
-在 Python 3.12 虚拟环境中，从仓库根目录运行上方命令。两份虚构季报采用相同单位。收入从 120 增至 150，环比增长 25%。毛利率按收入减成本后除以收入计算，从 30% 增至 36%，提高 6 个百分点。
+在 Python 3.12 虚拟环境中，从[Beta 2 源码](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip)解压后的项目根目录运行上方命令。两份虚构季报采用相同单位。收入从 120 增至 150，环比增长 25%。毛利率按收入减成本后除以收入计算，从 30% 增至 36%，提高 6 个百分点。
 
 第二份资料首次读取超时。恢复时复用第一份资料，第二份沿用原执行标识重试。报告提交后回执丢失，执行器暂停再次写入。只有查到唯一匹配的执行标识并核对正文后，才能补录报告编号。脚本会检查实际读取顺序、计算结果和报告总数。
 

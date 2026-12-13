@@ -10,17 +10,17 @@ A review bot reports two attempts to post a test summary. The pull request has o
 
 ## Check the two policies
 
-Run this [local simulation](../examples/06_idempotent_retry.py) in a fresh Python 3.12 environment from the repository root.
+Run this [local simulation](../examples/06_idempotent_retry.py) in a fresh Python 3.12 environment from the root of the extracted [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip).
 
 ```sh
-python -m pip install .
+python -m pip install dawnray-runtime==0.1.0b2
 python examples/06_idempotent_retry.py
 ```
 
 | Recovery policy | Tool attempts | Comments | Task state |
-| --- | ---: | ---: | --- |
-| `block_unknown` | 1 | 1 | Blocked |
-| `safe_retry` | 2 | 1 | Completed |
+|-----------------|--------------:|---------:|------------|
+| `block_unknown` |             1 |        1 | Blocked    |
+| `safe_retry`    |             2 |        1 | Completed  |
 
 The simulation drops the first reply. An SQLite uniqueness constraint prevents a duplicate, and the handler looks up the existing ID. With a service that inserts a new row on every request, the same retry policy could create a second comment.
 
