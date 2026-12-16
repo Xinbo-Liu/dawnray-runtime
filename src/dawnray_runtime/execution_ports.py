@@ -1,5 +1,6 @@
 """执行引擎通过这些接口保存进度、调用业务工具、核对权限和交付回答。"""
 
+from collections.abc import Awaitable
 from typing import Protocol
 
 from dawnray_runtime.context import ModelRequestContext
@@ -19,7 +20,7 @@ class RuntimeJournalPort(Protocol):
 
     async def save(self, snapshot: RuntimeSnapshot, event: RuntimeEvent, *,
                    expected: RuntimeSnapshot | None = None) -> None:
-        """已有进度须等于 expected 并且版本仍有效。首次写入不得覆盖已有任务。提交结果未知时中断执行。"""
+        """原样保存私有事件载荷。续写须匹配 expected 和版本，首次写入不得覆盖已有任务。提交结果未知时中断执行。"""
 
 
 class RuntimeToolsPort(Protocol):
@@ -60,7 +61,13 @@ class RuntimeToolsPort(Protocol):
 
 
 class RuntimeAuthorizationPort(Protocol):
-    """每次模型读取、工具执行和结果交付均重新授权。"""
+    """按任务核对执行和核实权限。宿主另行控制持久化数据的访问。"""
 
     async def check(self, job: RuntimeJob) -> None:
-        """拒绝、核验不可用或截止耗尽时抛出 RuntimeExecutionInterrupted 派生异常。核权本身不执行业务操作。"""
+        """通过时返回 None，拒绝时抛出异常。需中断整棵任务树时抛出 RuntimeExecutionInterrupted。"""
+
+
+async def require_authorized(check: Awaitable[object]) -> None:
+    """仅接受 None 表示授权通过。其他返回值触发 PermissionError，回调抛出的异常原样传播。"""
+    if await check is not None:
+        raise PermissionError("authorization_must_return_none")

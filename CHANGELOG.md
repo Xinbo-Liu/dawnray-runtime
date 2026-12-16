@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.0b3 · Beta
+
+### Recovery and upgrades
+
+Snapshot format v1 requires an explicit version, UTF-8 text and a matching tool reply history for every job. A completed host operation requires a successful receipt. Unversioned, unsupported and inconsistent records stop recovery. Finish or reconcile existing operations with their original packages, journal, checkpoints and identity settings. Switching keys or storage can repeat a write.
+
+SQLite binds each snapshot to its commit number and event with a SHA-256 digest. Recovery stops if the digest is missing or inconsistent. Finish pending operations with the build that wrote their journal. Subsequent writes also check the exact snapshot text and latest event. Reads wait for transient locks, including WAL recovery, within the lock timeout and execution budget.
+
+`RuntimeEngine` keeps the full request in `model_started` by default. Set `log_first_n_model_requests` to keep request bodies only for the first N attempts across the task tree, or to `0` to omit them throughout. Snapshot encoding avoids an intermediate copy of the task tree and preserves the canonical v1 JSON.
+
+### Tool history and inspection
+
+- Tool events keep execution and attempt references across model turns. Read authorized history with `read_tool_history`. Earlier events may be archived or lack attempt metadata.
+- Use `inspect_expired` for pending writes after the deadline. The graph adapter also supports `inspect_expired_tool` from the saved checkpoint. These reads never settle an attempt or resume a workflow.
+- The first-run guide uses the local lost-reply experiment. Workflow tests cover interrupted ticket creation, notification and asynchronous delivery.
+
+### Authorization and dispatch
+
+- Authorization callbacks return `None` on success and raise on denial. With a callback configured, `ToolExecutor` checks access before journal lookup and again before delivery.
+- Model requests and tool calls share live catalog and handler checks. If the tool selection changes during registration, the engine rebuilds the request within the remaining budget. If access or a catalog check fails before generation, a committed `model_failed` event records that the request was not sent. The attempt still counts.
+- Uncertain writes that forbid retries wait for verification. A child can accept a terminal receipt even when other children occupy all execution slots.
+
+### LangGraph and LangChain
+
+The optional adapter requires the matching runtime. Both entry points isolate each call's plan and check that authorization and injection use the same state. Identity is thread-local by default. To hand off an operation after the original worker stops, use `identity_mode="business"` with a trusted scope, stable key and async authorization callback.
+
 ## 0.1.0b2 · Beta
 
 Use `ToolExecutor` to protect an existing Python operation or `SQLiteJournal` to resume an agent on one machine. The optional `langchain-dawnray` package includes an async LangGraph node and LangChain middleware. The runtime source distribution includes offline fault experiments and examples for MCP, OpenAI Agents SDK, CrewAI and local Qwen inference.

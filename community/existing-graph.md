@@ -22,14 +22,14 @@ The first exception reaches the application. Once the original worker stops, res
 
 ## Run the two integrations
 
-Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the test suite. From its root, install the adapter in a fresh Python 3.12 environment and run the local examples.
+From the repository root, install the runtime and adapter in a fresh Python 3.12+ environment. Run the node and middleware tests together.
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install . ./integrations/langchain
 python -m unittest discover -s integrations/langchain/tests -v
 ```
 
-Use the [serial node](../integrations/langchain/README.md) when order matters. The [LangChain middleware](../integrations/langchain/src/langchain_dawnray/middleware.py) protects individual calls. Other calls in the same model response may already be running when one fails.
+Use the [serial node](../integrations/langchain/README.md) when order matters. The [LangChain middleware](../integrations/langchain/middleware.md) protects individual calls. Other calls in the same model response may already be running when one fails.
 
 ## 保留原图，只替换需要顺序保护的工具节点
 

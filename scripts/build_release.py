@@ -11,6 +11,8 @@ import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+_ADAPTER = Path("integrations/langchain")
+
 
 def release_channel(version: str, tag: str, *, public: bool) -> str:
     """用项目版本决定发布阶段。标签非空时必须完全匹配，公开构建只接受 Beta 和正式版。"""
@@ -26,18 +28,13 @@ def release_channel(version: str, tag: str, *, public: bool) -> str:
     return channel
 
 
-def check_release_docs(root: Path, channel: str) -> None:
-    """核对导出树中的阶段标记、发行分类和最新一节变更记录，保留过往版本的原始说明。"""
+def check_release_metadata(root: Path, channel: str) -> None:
+    """核对发行分类和发布流程实际提取的第一节变更记录。"""
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     status = {"Alpha": "3 - Alpha", "Beta": "4 - Beta", "Stable": "5 - Production/Stable"}[channel]
     classifiers = [c for c in project["classifiers"] if c.startswith("Development Status :: ")]
     if classifiers != ["Development Status :: " + status]:
         raise ValueError(f"pyproject.toml must declare {status}")
-    for filename in ("README.md", "README.zh-CN.md", project["readme"]):
-        text = (root / filename).read_text(encoding="utf-8")
-        header = text.partition("\n## ")[0]
-        if re.findall(r" · (Alpha|Beta|Stable) *$", header, re.MULTILINE) != [channel]:
-            raise ValueError(f"{filename} must identify the {channel} build")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     latest = re.search(r"^## (.+)$", changelog, re.MULTILINE)
     expected = f"{project['version']} · {channel}"
@@ -47,9 +44,9 @@ def check_release_docs(root: Path, channel: str) -> None:
 
 def check_adapter_version(root: Path, version: str) -> None:
     """候选源树中的两个发行包及适配包的精确依赖必须指向同一版本。"""
-    config = root / "integrations/langchain/pyproject.toml"
+    config = root / _ADAPTER / "pyproject.toml"
     adapter = tomllib.loads(config.read_text(encoding="utf-8"))["project"]
-    pins = [d for d in adapter["dependencies"] if re.match(r"(?i)^dawnray[-_.]runtime\b", d.strip())]
+    pins = [d for d in adapter["dependencies"] if re.match(r"(?i)^dawnray[-_.]+runtime(?![\w.-])", d.strip())]
     if (adapter["name"] != "langchain-dawnray" or adapter["version"] != version
             or pins != [f"dawnray-runtime=={version}"]):
         raise ValueError("adapter version and exact runtime dependency must match the release")
@@ -120,7 +117,7 @@ def main() -> None:
             archive.extractall(directory)
         checkout = Path(directory) / prefix
         try:
-            check_release_docs(checkout, channel)
+            check_release_metadata(checkout, channel)
             check_adapter_version(checkout, version)
         except ValueError as error:
             parser.error(str(error))
@@ -132,7 +129,7 @@ def main() -> None:
                 config.write(links)
         build_packages(checkout, dist, isolated=not args.no_isolation, source=archive_path)
         if args.adapter_dir:
-            build_packages(checkout / "integrations/langchain", args.adapter_dir.resolve(),
+            build_packages(checkout / _ADAPTER, args.adapter_dir.resolve(),
                            isolated=not args.no_isolation)
 
 

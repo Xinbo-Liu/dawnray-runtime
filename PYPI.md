@@ -2,23 +2,25 @@
 
 Dawnray records a tool call before dispatch. After a worker restart, reuse a saved receipt, retry a repeatable operation or pause an uncertain write until the service can confirm it.
 
-Python 3.12+ · Standard library only · MIT · Beta
+Python 3.12+ · Standard library only · MIT
 
 ## Installation
 
-Install [Dawnray Runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) in a Python 3.12+ virtual environment. The import name is `dawnray_runtime`.
+Choose one command in a fresh Python 3.12+ environment. Replace `VERSION` with the release shown on the package page.
+
+For [Python tools and agents](https://pypi.org/project/dawnray-runtime/), install the runtime and import `dawnray_runtime`.
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2
+python -m pip install "dawnray-runtime==VERSION"
 ```
 
-For LangChain or LangGraph, install [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/) instead. Pip installs the matching runtime and framework dependencies.
+For [LangChain or LangGraph](https://pypi.org/project/langchain-dawnray/), install the adapter. Pip resolves the matching runtime and framework dependencies.
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install "langchain-dawnray==VERSION"
 ```
 
-[Current integration guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.md) · [简体中文](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.zh-CN.md) · [Beta 2 release files](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2)
+[Integration guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.md) · [简体中文](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.zh-CN.md) · [Release files and checksums](https://github.com/Xinbo-Liu/dawnray-runtime/releases)
 
 ## Use an existing tool
 
@@ -52,13 +54,13 @@ with TemporaryDirectory() as folder:
     asyncio.run(main(folder))
 ```
 
-For a new business action choose a new key. Use the same scope, key, tool and arguments when recovering an unfinished action. Supply an async `authorize` callback to check current access and enforce permissions on the resource.
+Reuse the same journal, scope, key, tool and arguments to recover an action. Give each intentional repeat a new key. Only one worker may act on that identity at a time. An async `authorize()` callback should check current access to the target and receipt, return `None` on success and raise on denial.
 
-The optional `langchain-dawnray` package lets existing graphs keep their checkpointer. Choose `DawnrayToolNode` for ordered calls or `RecoveryMiddleware` for independent calls.
+The optional `langchain-dawnray` package works with your graph checkpointer. Choose `DawnrayToolNode` for ordered calls or `RecoveryMiddleware` for independent calls. The default identity includes the thread ID. A handoff to a different thread requires `identity_mode="business"`, a trusted scope, a stable key and an async authorization callback.
 
 ## Choosing when to retry
 
-If a call started but its result is unknown, Dawnray stops by default. You can allow retries for specific operations. Every agent that uses the tool follows those rules.
+An uncertain call blocks by default. Mark an operation `safe_retry` only if repeating it is safe. The original plan and the current policy must both permit a retry.
 
 ```python
 from dawnray_runtime.tool_catalog import ToolOperation
@@ -69,14 +71,16 @@ operations = (
 )
 ```
 
-With these settings, Dawnray can read a check again. If the worker lost the reply after posting a summary, Dawnray stops the job with `tool_result_unknown` so the application can check whether the comment appeared.
+For a tool registered with these operations, the engine may repeat a read. An unconfirmed write blocks the job with `tool_result_unknown`. With `ToolExecutor`, specify the policy through `recovery` and handle `ToolOutcomeUnknown` on recovery.
 
-If an uncertain write blocks, a trusted read-only callback can return the original receipt or leave the action unresolved. A missing search result alone cannot prove a write never happened. Third-party integrations are optional. The core package has no runtime dependencies outside Python.
+A trusted read-only lookup can return a confirmed receipt, `None` for insufficient evidence or `NotApplied()` when the provider guarantees no prior attempt took effect or can complete later. A missing search result alone cannot establish that guarantee.
+
+For SQLite journals, use `dawnray_runtime.inspection.read_tool_history` to trace registrations and confirmations across model turns. After expiry, `inspect_expired` can check a pending write with separate read access. Its observation never authorizes a retry or resumes dependent work. The matching source archive includes the local experiment `python examples/07_lost_reply.py`.
 
 ## Connecting your application
 
 `RuntimeEngine` runs the agent with your model client, tools, authorization checks and a journal that saves progress. To resume a task, use the same Dawnray version that saved it. Load the latest committed snapshot with `loads_snapshot` and pass it to a new engine. The source distribution includes an integration guide in English and Simplified Chinese.
 
-## Versions
+## Upgrading
 
-Beta 2 (`0.1.0b2`) is the first Dawnray release on PyPI. See the [changelog](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/CHANGELOG.md) for snapshot and journal changes before upgrading.
+Snapshots use format v1. Keep unversioned or unsupported records intact. Finish pending operations with the original packages, journal, checkpoints and identity settings. Switching keys or storage can repeat a write. See the [changelog](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/CHANGELOG.md) for release-specific changes.

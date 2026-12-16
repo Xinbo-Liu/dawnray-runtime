@@ -6,43 +6,54 @@ How many tests passed on this pull request (PR)? Give an agent read-only access 
 
 ## Installation
 
-Use a virtual environment with Python 3.12 or later. The code in this guide uses only the [core runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/). Install Beta 2 from PyPI and import it as `dawnray_runtime`.
+Use a fresh Python 3.12+ environment. The examples in this guide need only the core package, imported as `dawnray_runtime`. Run the commands from the source root containing `pyproject.toml`.
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2
+python -m pip install .
 ```
 
-For an existing LangChain agent or LangGraph graph, install [the adapter](https://pypi.org/project/langchain-dawnray/0.1.0b2/) instead. It includes the matching runtime as a dependency. Import the [node](../integrations/langchain/README.md) from `langchain_dawnray` and the [middleware](../integrations/langchain/middleware.md) from `langchain_dawnray.middleware`.
+For LangChain or LangGraph, install both packages in one step instead. Import the [node](../integrations/langchain/README.md) from `langchain_dawnray` and the [middleware](../integrations/langchain/middleware.md) from `langchain_dawnray.middleware`.
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install . ./integrations/langchain
 ```
+
+Pip may download build tools and framework dependencies. For a published version, use the guide and examples from its [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases). Replace `VERSION` in the commands below with that release's package version, without the `v` prefix.
+
+### Published packages
+
+Choose `python -m pip install "dawnray-runtime==VERSION"` for the [core](https://pypi.org/project/dawnray-runtime/) or `python -m pip install "langchain-dawnray==VERSION"` for the [adapter](https://pypi.org/project/langchain-dawnray/). The adapter requires the same version of the runtime. Check both package pages before selecting a release for a graph.
 
 ### Offline installation
 
-Download the core wheel and `SHA256SUMS.txt` from the [Beta 2 release](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2). Compare the wheel's SHA-256 digest with its entry in the file, then run this command in the download directory.
+For the core, download the wheel and `SHA256SUMS.txt` from the same release. Verify the wheel's SHA-256 digest against the manifest, then run this command in the download directory.
 
 ```sh
-python -m pip install --no-index --no-deps ./dawnray_runtime-0.1.0b2-py3-none-any.whl
+python -m pip install --no-index --no-deps ./dawnray_runtime-VERSION-py3-none-any.whl
 ```
 
-For an offline **LangChain or LangGraph** installation, prepare a directory of wheels on a connected machine with the same operating system, architecture and Python version as the target. Use a new directory so it contains only the selected packages and their dependencies.
+For the adapter, use a connected machine with the same operating system, architecture and Python version as the target. Start with an empty `wheelhouse`. The download includes the runtime and framework dependencies.
 
 ```sh
-python -m pip download --only-binary=:all: --dest ./wheelhouse langchain-dawnray==0.1.0b2
+python -m pip download --only-binary=:all: --dest ./wheelhouse "langchain-dawnray==VERSION"
 ```
 
-Copy the entire `wheelhouse` directory to the target. Check the two Dawnray wheels against `SHA256SUMS.txt` and `LANGCHAIN-SHA256SUMS.txt` from the same release. From the parent of `wheelhouse`, run the following command.
+Check the runtime and adapter wheels against `SHA256SUMS.txt` and `LANGCHAIN-SHA256SUMS.txt` respectively. Copy the entire directory to the target and run the install command from its parent.
 
 ```sh
-python -m pip install --no-index --find-links ./wheelhouse langchain-dawnray==0.1.0b2
+python -m pip install --no-index --find-links ./wheelhouse "langchain-dawnray==VERSION"
 ```
 
-### From source
+### Snapshot format and upgrades
 
-The [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) contains the scripts and tests referenced below. Extract it and open the directory containing `pyproject.toml`. To build the core locally, run `python -m pip install .` there. To build both packages, run `python -m pip install . ./integrations/langchain`. Both builds require `setuptools>=77`. Pip may download the build tools and any framework dependencies.
+Snapshot v1 contains exactly two fields. `format_version` is the integer `1` and `snapshot` holds the complete state. The package version and SQLite commit number are independent of the format version.
 
-Resume unfinished tasks with the version that saved their snapshots. Start new tasks on the upgraded version.
+`dumps_snapshot` encodes data classes one level at a time. Each commit stores the full v1 state. Folding shortens the model input while preserving the original messages in the snapshot for authorized reads.
+
+- **Check the record.** `loads_snapshot` raises `UnsupportedSnapshotVersion` (a `ValueError` from `dawnray_runtime.snapshot`) for a missing or unsupported version. Malformed data raises `ValueError`. In both cases preserve the record and stop recovery. Only an absent record can start a new operation.
+- **Check the history.** Text must be encodable as UTF-8. Every job, including a finished child, must pair each reply with a unique call ID and matching tool name. Only pending calls in the final batch may lack replies.
+- **Recover from SQLite.** Use [`SQLiteJournal.load`](sqlite.md#read-and-write-conflicts) to verify the snapshot against its committed event. Decoding JSON alone cannot establish that they belong together. Keep journals without commit digests with their original build.
+- **Switch versions between operations.** Pause submissions and finish or reconcile pending work using its original packages, journal, graph checkpoints and identity settings. Include receipts the graph may still read. Keep unresolved writes on hold. Changing the journal, key or identity mode can repeat a write. Use the new version for new operations. On rollback, retain the matching packages to finish v1 tasks.
 
 ## Connect a code review tool
 
@@ -130,7 +141,10 @@ engine = RuntimeEngine(
     authorization=AllowAllAccess(),
 )
 state = asyncio.run(engine.run())
-print(json.loads(state.job(state.root_ref).outcome_json)["answer"])
+answer = json.loads(state.job(state.root_ref).outcome_json)["answer"]
+assert answer == f"tests: {checks['tests']}"
+assert state.model_calls == 2 and state.tool_calls == 1
+print(answer)
 ```
 
 The program prints `tests: 128 passed`, the test result in the local data. `AllowAllAccess` approves the job's authorization requests. `definitions(job)` limits the operations available to this job.
@@ -141,16 +155,16 @@ The program prints `tests: 128 passed`, the test result in the local data. `Allo
 
 [MemoryJournal](../src/dawnray_runtime/local.py) stores progress in memory. Its contents disappear when the process exits. For another worker to pick up the task, connect the journal to persistent storage.
 
-A snapshot captures the current state of a task, including messages, tool calls and usage counters. Save the initial snapshot when the application accepts a job. The engine then calls `journal.save(snapshot, event, expected=previous)` as the job progresses.
+A snapshot contains the messages, tool calls and usage counters. Save it when accepting a job if you need a durable record before execution begins. The engine calls `journal.save(snapshot, event, expected=previous)` as the job progresses.
 
-Reject a stale `expected` snapshot, including reuse of one journal after a later attempt. Expired jobs cannot be reopened by reconciliation. Inside `save`, encode the snapshot as JSON with `dumps_snapshot(snapshot)`. Commit it with the event in one transaction and return when the commit succeeds. If several workers share the journal, check writer ownership and snapshot version in that same transaction.
+Inside `save`, encode the snapshot with `dumps_snapshot`. In a single transaction, check writer ownership and the expected prior state, then commit the snapshot and event together. Reject a stale predecessor even when the caller reuses the same journal instance. Return only after the commit succeeds.
 
 ### Load progress
 
 Once the new worker owns the job, read the latest committed snapshot from the trusted journal. Use the same version of Dawnray that wrote it. Pass the snapshot text to `resume` below. The new engine keeps the original deadline and remaining call limits.
 
 ```python
-from dawnray_runtime import RuntimeEngine, loads_snapshot
+from dawnray_runtime import RuntimeEngine, dumps_snapshot, loads_snapshot
 
 
 async def resume(saved_json, *, model, tools, journal, authorization):
@@ -164,11 +178,21 @@ async def resume(saved_json, *, model, tools, journal, authorization):
     return await engine.run()
 ```
 
+Try the completed job from the example above. Reloading it preserves the answer and spends no additional calls.
+
+```python
+restored = asyncio.run(resume(
+    dumps_snapshot(state), model=engine.model, tools=engine.tools,
+    journal=engine.journal, authorization=engine.authorization,
+))
+assert restored == state
+```
+
 ### What happens next
 
 If the journal already contains `tests: 128 passed`, the new worker reuses that result. If the journal only shows that `read_check` started, Dawnray decides whether it can read the check again.
 
-It checks whether the operation allowed retries when the model requested it and whether the tool still allows them now. If both checks pass and the job still has permission, time and calls left, Dawnray can make another attempt. Each retry counts toward the call limit.
+An uncertain call whose original plan forbids retries blocks without a live lookup of the tool. A retry requires permission from both the original and current policies, current access, time and call budget. The following cases apply to tool calls.
 
 | Situation                                             | Recovery behavior                                                                                                                                                              |
 |-------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -186,7 +210,16 @@ Cancellation during a save also raises `asyncio.CancelledError`. Requests alread
 
 Verification and the wait for the journal commit share the original deadline. If that wait times out, let the writer finish and reload the latest snapshot. A receipt may already be saved.
 
-For [SQLite](sqlite.md), load the latest state with a fresh journal after the previous worker stops. If a job is blocked with `tool_result_unknown`, bind the decision to its exact `attempt_ref`. Use the trusted service to check `record.reference`. Return the original `ToolResult` for a confirmed effect, `None` for uncertainty or `NotApplied()` **only** when the service guarantees that no outstanding attempt can take effect. A missing search result alone is insufficient. The application checks authority before and after verification.
+For [SQLite](sqlite.md), load the latest state with a fresh journal after the previous worker stops. Read `record = state.job(job_ref).blocked_call`. If it is `None`, there is no blocked attempt to verify. Bind the decision to `record.attempt_ref` and look up `record.reference` in the trusted service. Authorization is checked before and after lookup.
+
+| Evidence returned by `verify`            | What the runtime commits                                                                     |
+|------------------------------------------|----------------------------------------------------------------------------------------------|
+| `None`, including an inconclusive search | Nothing. Keep the attempt blocked.                                                           |
+| `NotApplied()`                           | Resume only if the service guarantees no previous attempt took effect or can complete later. |
+| Original `ToolResult` with an outcome    | Commit the outcome directly. A child needs no free execution slot.                           |
+| Original `ToolResult` without an outcome | Save the receipt and resume the job. The confirmed call is skipped.                          |
+
+If resuming a child would exceed `active_children`, the runtime reports `runtime_active_children_exceeded` and leaves the journal unchanged. Reload and verify the same attempt when a slot is free.
 
 ```python
 from dawnray_runtime.reconciliation import NotApplied, reconcile_call
@@ -203,6 +236,12 @@ The trusted application matches the service record to the execution reference, t
 
 Pass the returned snapshot and the same journal to a new engine. Model-driven tasks still require their model after tool receipts have been saved. Confirmed absence allows one attempt under the existing permissions and limits. A new interruption needs fresh evidence. A closed parent cannot restart a child.
 
+### Inspect an expired tool call
+
+Use [read-only inspection](execution.md#inspect-an-expired-write) after the worker stops. A crash can leave an unresolved tool in a running job before it becomes blocked. For a native job, pass the original `ToolCall` and its operation ID in `NativeTarget(root_ref=..., job_ref=..., call=..., operation_id=...)` from `dawnray_runtime.inspection`. Verify the resource and current read permission outside the model. The built-in agent tools are excluded.
+
+A pending child call can be checked after its parent closes. Neither job restarts. To read the [history](sqlite.md#tool-events) of one authorized job, supply only the root and job references. A confirmed delivery, registration and provider lookup have different meanings. An event by itself cannot prove that a provider applied a write.
+
 ## Adapter interfaces
 
 | Interface                                                             | Adapter behavior                                                                                 |
@@ -213,6 +252,8 @@ Pass the returned snapshot and the same journal to a new engine. Model-driven ta
 | [RuntimeAuthorizationPort](../src/dawnray_runtime/execution_ports.py) | Recheck access on recovery and before model and tool calls. Interrupt the run on loss of access. |
 
 ### Control access to tools
+
+An authorization callback returns `None` on success and raises on denial. Any other return value, including a boolean, raises `PermissionError`. Raise `RuntimeExecutionInterrupted` to stop the entire task tree. When `run()` finds a root that has already stopped, it returns the snapshot directly. The application must authorize access to stored results.
 
 - Single-operation tools can omit `selector`, `owner` and `category`. The built-in `FlatToolCatalog` supports flat objects with string, integer, number and boolean fields. It checks required and extra fields, enums, numeric ranges and string lengths.
 - For nested arguments, implement [ToolCatalogPort](../src/dawnray_runtime/tool_catalog.py). Register [AGENT_TOOL_SPECS](../src/dawnray_runtime/tool_specs.py) alongside your tools. The engine supplies the built-in handlers, so you only bind your own.
@@ -227,14 +268,40 @@ Before sending a request, Dawnray measures its size as compact UTF-8 JSON, inclu
 
 Set `ModelRequestContext.response_schema_json` once the model has retrieved the material it needs. A `StructuredModelRequest` keeps references to previously folded messages. The engine leaves new material intact and offers no tools. The answer is a JSON object with unique keys and finite numbers. The adapter validates fields against the schema and raises `ModelResponseInvalid` on a mismatch. Buffered content can be sent after validation and authorization.
 
-### Concurrency and completion
+### Model request logs
 
-- Each engine runs one `run()` at a time. Parent and child jobs share the deadline and call limits. Use `delegation_depth` for maximum depth and `active_children` for concurrent children across the tree. Cap external timeouts with [remaining_execution_seconds](../src/dawnray_runtime/execution_budget.py).
-- A model attempt counts at `model_started`. If the available tools change during that save, the engine rebuilds the request. The attempt still counts. Content and observation callbacks inherited by background tasks expire at the end of the model turn.
-- The engine checks the planned operation and arguments before `tool_started`. For an unavailable tool, invalid arguments or a catalog error, return a `ToolResult` with `rejected=True`. The engine saves `tool_rejected` and charges one unit without creating an execution ID. A rejected retry leaves any earlier uncertain result open for verification.
-- At `tool_started` the engine records an attempt and charges one unit. It then rechecks access and the tool binding before entering the handler. A change during that save can prevent dispatch. The attempt still counts once.
-- A tool can return `completed`, `waiting_input` or `blocked`. The engine saves the status and result together at `tool_completed`. Later calls in the same turn stay pending. A blocked result can have empty text.
-- To request a revision, `finalize` returns nonempty feedback without an outcome. A terminal outcome produces `job_finished`. If the journal saved only the answer, the engine may validate that answer again during recovery. When the journal has a terminal state, the engine returns it directly.
+By default, `model_started` carries the full request that passed preflight, including the visible messages, tool definitions, host observation and any output constraints for that turn. Registration alone does not prove dispatch.
+
+`SQLiteJournal` stores the event with its private payload. The `MemoryJournal` in the example keeps only the latest snapshot. `read_tool_history` returns tool events only. Protect stored requests with the same access controls as the original input, including private continuation data.
+
+Long tasks can log the same history many times. Use `log_first_n_model_requests` when constructing `RuntimeEngine` to control how many requests to keep.
+
+- Omit the argument or pass `None` to keep every request.
+- Pass a positive integer such as `log_first_n_model_requests=10` to keep the first 10 requests. Later attempts still emit `model_started` with `{}` as the payload.
+- Pass `0` to use `{}` from the first attempt. Negative numbers, booleans and other non-integers raise `ValueError`.
+
+The root and all its children share the snapshot's `model_calls` counter in commit order. Each registered retry or correction counts. Pass the same setting again on restart to keep the limit. Changing it affects only future registrations and leaves the counter and prior events intact.
+
+The setting affects only the request payload in `model_started`. Even at `0`, snapshots, responses and tool events can contain private data. The snapshot may lack turn-specific observations needed to reconstruct an omitted request. Model inputs and recovery rules are unchanged.
+
+### Model attempts and recovery
+
+The engine checks the live catalog and handler bindings when building a request. Preflight failures consume no attempts. At `model_started` the attempt counts toward the limit. The engine then authorizes the saved job and rechecks its tools.
+
+- **Selection changed.** The engine records the unsent attempt and rebuilds the request within the remaining budget.
+- **Authorization or catalog lookup raised before generation.** If the job is still active and the write can commit, `model_failed` records `dispatched=false` and `reason=model_not_dispatched`. The root caller receives the error. Restore access and reload the journal. The original deadline and spent attempt still apply.
+- **Delivery is uncertain.** A cancelled or unconfirmed commit requires a fresh read. Losing access after generation does not prove the request was unsent. If `model_inflight` remains set, recovery normally blocks the job with `model_result_unknown`. A job generating a final answer with `response_context_json` set and `correcting_response` false can regenerate it within the original limits. That phase offers no tools.
+
+Content and observation callbacks inherited by background tasks expire at the end of the turn.
+
+### Tool dispatch and completion
+
+- Before `tool_started`, the engine checks the operation and arguments. For an unavailable tool, invalid arguments or a catalog error, the host returns a `ToolResult` with `rejected=True`. A first rejection records `tool_rejected` and consumes one unit without creating an execution ID. A rejected retry leaves any earlier uncertain result open for verification.
+- `tool_started` records an attempt and consumes one unit. Before dispatch the engine checks access, tool identity, lifecycle, parameter constraints, operation policy and the registered handler with its optional validator. A withdrawn, replaced or duplicate binding prevents dispatch. The attempt still counts only once.
+- A tool may end the job with `completed`, `waiting_input` or `blocked`. The engine saves the status and result together at `tool_completed`. Later calls stay pending. A blocked result can have empty text.
+- `finalize` can request a revision by returning nonempty feedback without an outcome. A terminal outcome produces `job_finished`. If only the answer was saved, recovery may validate it again.
+
+Each engine runs one `run()` at a time. Parent and child jobs share the deadline and call limits. Use `delegation_depth` for maximum depth and `active_children` for concurrent children across the tree. Cap external timeouts with [remaining_execution_seconds](../src/dawnray_runtime/execution_budget.py).
 
 ## Code review examples
 

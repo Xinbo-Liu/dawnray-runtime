@@ -1,14 +1,20 @@
 """原生 create_agent、离线模型和真实工具钩子的交叉验证。"""
 
 import asyncio
+import json
+import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, patch
 
 from langchain.agents import AgentState, create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -16,8 +22,10 @@ from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
+from dawnray_runtime.errors import RuntimeBudgetExhausted, RuntimeExecutionInterrupted
 from dawnray_runtime.execution import NotApplied
 from langchain_dawnray import DawnrayToolNode, execution_ref
+from langchain_dawnray.inspection import inspect_expired_tool
 from langchain_dawnray.middleware import RecoveryMiddleware
 
 
@@ -26,6 +34,525 @@ class Model(FakeMessagesListChatModel):
 
     def bind_tools(self, tools, **kwargs):
         return self
+
+
+class GuideTests(TestCase):
+    """运行包内工具节点示例，再用文档里的两个工厂构造真实中间件。"""
+
+    def test_documented_handoff(self):
+        def factory(name, symbol):
+            """在独立的命名空间按顺序运行包内示例，取出该指南定义的工厂。"""
+            path = Path(__file__).resolve().parents[1] / name
+            text = path.read_text(encoding="utf-8")
+            namespace = {}
+            for block in re.split(r"^```[ \t]*python[ \t]*$", text, flags=re.MULTILINE)[1:]:
+                parts = re.split(r"^```[ \t]*$", block, maxsplit=1, flags=re.MULTILINE)
+                if len(parts) == 1:
+                    self.fail(f"unclosed Python example in {name}")
+                exec(compile(parts[0], str(path), "exec"), namespace)
+            return namespace[symbol]
+
+        business_options = factory("README.md", "business_options")
+        build_agent = factory("middleware.md", "build_agent")
+        writes = []
+
+        @tool
+        def post(body: str) -> str:
+            """发布一条评审评论。"""
+            writes.append(body)
+            return "comment #1"
+
+        journal = Path(self.enterContext(TemporaryDirectory())) / "calls.db"
+        options = business_options("acme", "reviews", "post-42", AsyncMock(return_value=None))
+        for ref in ("first", "next"):
+            plan = AIMessage(content="", tool_calls=[{"id": ref, "name": "post", "args": {"body": "ok"}}])
+            model = Model(responses=[plan, AIMessage(content="done")])
+            agent = build_agent(model, [post], InMemorySaver(), AsyncMock(return_value=None),
+                                journal=journal, **options)
+            config = {"configurable": {"thread_id": ref}}
+            result = asyncio.run(agent.ainvoke({"messages": ["review"]}, config, durability="sync"))
+            reply = result["messages"][-2]
+            self.assertEqual((reply.tool_call_id, reply.content), (ref, "comment #1"))
+        self.assertEqual(writes, ["ok"])
+
+
+class ReviewState(AgentState):
+    """宿主注入目标仓库，模型只提供评论正文。"""
+
+    repo: str
+
+
+class IdentityTests(IsolatedAsyncioTestCase):
+    """两个框架入口共用同一组故障、权限和外部操作计数。"""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.post = AsyncMock(return_value="comment #7")
+        self.authorize = AsyncMock(return_value=None)
+        self.lookup = AsyncMock(return_value=None)
+
+    def app(self, entry, ref, *, tenant="red", mode="business", body="ok", checkpoint=True, **overrides):
+        """新建图与当前计划，仅通过同一工具日志接手另一线程的操作。"""
+        @tool(response_format="content_and_artifact")
+        async def review(body: str, repo: Annotated[str, InjectedState("repo")]) -> tuple[str, dict]:
+            """在当前目标仓库发布评论。"""
+            return await self.post(repo, body, execution_ref()), {"repo": repo}
+
+        options = dict(journal=self.folder / f"{entry}.db", scope=lambda r: json.dumps([tenant, r.state["repo"]]),
+                       key=lambda r: "post:42", authorize=self.authorize, reconcile=self.lookup)
+        if mode is not None:
+            options["identity_mode"] = mode
+        options.update(overrides)
+        plan = AIMessage(id="plan-" + ref, content="", tool_calls=[
+            {"name": "review", "args": {"body": body}, "id": ref}
+        ])
+        saver = InMemorySaver() if checkpoint else None
+        if entry == "node":
+            graph = StateGraph(ReviewState)
+            graph.add_node("tools", DawnrayToolNode([review], **options))
+            graph.add_edge(START, "tools")
+            graph.add_edge("tools", END)
+            return graph.compile(checkpointer=saver), plan
+        model = Model(responses=[plan, AIMessage(content="done")])
+        agent = create_agent(model, [review], state_schema=ReviewState, checkpointer=saver,
+                             middleware=[RecoveryMiddleware(**options)])
+        return agent, "post"
+
+    async def submit(self, entry, thread, *, repo="project", ref=None, checkpoint=True, **options):
+        """用当前线程提交计划，允许同一线程通过新调用编号重新规划。"""
+        app, message = self.app(entry, ref or thread, checkpoint=checkpoint, **options)
+        state = {"messages": [message], "repo": repo}
+        return await app.ainvoke(state, {"configurable": {"thread_id": thread}},
+                                 durability="sync" if checkpoint else None)
+
+    async def test_checkpoint_inspection_cannot_resume_or_deliver_a_message(self):
+        """从真实失败检查点读取三种身份，节点和中间件都不能执行图或交付附件。"""
+        self.post.side_effect = TimeoutError("lost")
+        for entry in ("node", "middleware"):
+            for mode, keyed in (("thread", False), ("thread", True), ("business", True)):
+                with self.subTest(entry=entry, mode=mode, keyed=keyed):
+                    self.post.reset_mock()
+                    key = (lambda _: "post:42") if keyed else None
+                    app, message = self.app(entry, "original", mode=mode, key=key)
+                    config = {"configurable": {"thread_id": "thread-1"}}
+                    with self.assertRaises(TimeoutError):
+                        await app.ainvoke({"messages": [message], "repo": "project"}, config, durability="sync")
+                    state = await app.aget_state(config)
+                    path = self.folder / f"{entry}.db"
+                    before = path.read_bytes()
+                    lookup = AsyncMock(return_value="external-id")
+                    options = dict(checkpoint=state, tool_call_id="original", authorize=AsyncMock(return_value=None),
+                                   scope=lambda s: json.dumps(["red", s.values["repo"]]), identity_mode=mode,
+                                   key=key, lookup=lookup, timeout_seconds=3)
+                    with patch("dawnray_runtime.inspection.time", return_value=10**12):
+                        result = await inspect_expired_tool(path, **options)
+                        self.assertEqual((result.status, result.external_id), ("applied", "external-id"))
+                        lookup.assert_awaited_once_with(self.post.await_args.args[-1])
+                        with self.assertRaises(PermissionError):
+                            await inspect_expired_tool(path, **(options | {"authorize": AsyncMock(return_value=False)}))
+                        with self.assertRaisesRegex(ValueError, "checkpoint_required"):
+                            await inspect_expired_tool(path, **(options | {"checkpoint": None}))
+                        with self.assertRaisesRegex(ValueError, "planned_tool_required"):
+                            await inspect_expired_tool(path, **(options | {"tool_call_id": "other"}))
+
+                        async def switch_target(_):
+                            state.values["repo"] = "foreign"
+                            return "private"
+
+                        with self.assertRaisesRegex(ValueError, "operation_identity_changed"):
+                            await inspect_expired_tool(path, **(options | {"lookup": switch_target}))
+                    self.assertEqual(path.read_bytes(), before)
+                    self.post.assert_awaited_once()
+                    current = await app.aget_state(config)
+                    self.assertEqual(current.config, state.config)
+                    self.assertFalse(any(isinstance(m, ToolMessage) for m in current.values["messages"]))
+                    self.lookup.assert_not_called()
+
+    async def test_identity_callback_cannot_switch_checkpoint_during_inspection(self):
+        """即使业务键保持不变，查询前和交付前也必须验证回调返回后的检查点。"""
+        self.post.side_effect = TimeoutError("lost")
+        app, message = self.app("node", "original")
+        config = {"configurable": {"thread_id": "thread-1"}}
+        with self.assertRaises(TimeoutError):
+            await app.ainvoke({"messages": [message], "repo": "project"}, config, durability="sync")
+        # 四个授权位置分别在首次读取、服务查询、复读和交付之前。
+        for change_at, expected_queries in ((2, 0), (4, 1)):
+            state = await app.aget_state(config)
+            lookup = AsyncMock(return_value="private")
+            authorize = AsyncMock(return_value=None)
+
+            def key(snapshot):
+                if authorize.await_count == change_at:
+                    snapshot.config["configurable"]["checkpoint_id"] = "changed"
+                return "post:42"
+
+            with patch("dawnray_runtime.inspection.time", return_value=10**12):
+                with self.assertRaisesRegex(ValueError, "operation_identity_changed"):
+                    await inspect_expired_tool(
+                        self.folder / "node.db", checkpoint=state, tool_call_id="original",
+                        authorize=authorize, lookup=lookup, timeout_seconds=3, identity_mode="business",
+                        key=key, scope=lambda s: json.dumps(["red", s.values["repo"]]),
+                    )
+            self.assertEqual(lookup.await_count, expected_queries)
+        self.post.assert_awaited_once()
+
+    async def test_default_thread_mode_and_business_receipts(self):
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                await self.submit(entry, "a", mode=None)
+                await self.submit(entry, "a", mode=None, ref="replan")
+                self.post.assert_awaited_once()
+                await self.submit(entry, "b", mode="thread")
+                self.assertEqual(self.post.await_count, 2)
+                await self.submit(entry, "a")
+                result = await self.submit(entry, "b")
+                reply, = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+                self.assertEqual((reply.tool_call_id, reply.content, reply.artifact),
+                                 ("b", "comment #7", {"repo": "project"}))
+                self.assertEqual(self.post.await_count, 3)
+                with self.assertRaisesRegex(ValueError, "operation_identity_conflict"):
+                    await self.submit(entry, "c", body="different")
+                await self.submit(entry, "d", tenant="blue")
+                await self.submit(entry, "e", repo="other")
+                self.assertEqual(self.post.await_count, 5)
+                self.assertEqual(len({args.args[-1] for args in self.post.await_args_list}), 5)
+
+    async def test_unreadable_business_receipt_never_starts_a_new_operation(self):
+        """沿用同一业务身份读取已完成或未决的损坏记录，核实零派发、零回查、零修改。"""
+        for entry in ("node", "middleware"):
+            for pending in (False, True):
+                path = self.folder / f"{entry}-{pending}.db"
+                self.post.reset_mock()
+                self.post.side_effect = TimeoutError() if pending else None
+                if pending:
+                    with self.assertRaises(TimeoutError):
+                        await self.submit(entry, "a", journal=path)
+                else:
+                    await self.submit(entry, "a", journal=path)
+                self.post.assert_awaited_once()
+                self.post.side_effect = None
+                with closing(sqlite3.connect(path)) as db:
+                    version, raw = db.execute("SELECT version, snapshot FROM dawnray_snapshots").fetchone()
+                    events = db.execute("SELECT * FROM dawnray_events ORDER BY version").fetchall()
+                    data = json.loads(raw)
+                    # 字段和版本完整，但未决尝试伪装为终态，或已完成回执被改成拒绝。
+                    inconsistent = json.loads(raw)
+                    job = inconsistent["snapshot"]["jobs"][0]
+                    if pending:
+                        job.update(status="completed", outcome_json="{}")
+                    else:
+                        job["calls"][0]["result"]["rejected"] = True
+                    # 单独解码仍合法。新线程不能把被改写的尝试当成未执行，也不能复用错配的回执。
+                    changed = json.loads(raw)
+                    record = changed["snapshot"]["jobs"][0]["calls"][0]
+                    if pending:
+                        record["absent_through"] = record["attempts"]
+                    else:
+                        record["execution_ref"] = "another-execution"
+                    for invalid, reason in (
+                        (data["snapshot"], "journal_snapshot_unsupported"),
+                        ({**data, "format_version": 2}, "journal_snapshot_unsupported"),
+                        ({**data, "snapshot": {}}, "journal_read_failed"),
+                        (inconsistent, "journal_read_failed"),
+                        (changed, "journal_read_failed"),
+                    ):
+                        with self.subTest(entry=entry, pending=pending, reason=reason):
+                            payload = json.dumps(invalid)
+                            with db:
+                                db.execute("UPDATE dawnray_snapshots SET snapshot=?", (payload,))
+                            with self.assertRaisesRegex(RuntimeExecutionInterrupted, reason):
+                                await self.submit(entry, "b", journal=path)
+                            self.post.assert_awaited_once()
+                            self.lookup.assert_not_awaited()
+                            rows = db.execute("SELECT version, snapshot FROM dawnray_snapshots").fetchall()
+                            self.assertEqual(rows, [(version, payload)])
+                            self.assertEqual(db.execute("SELECT * FROM dawnray_events ORDER BY version").fetchall(),
+                                             events)
+
+    async def test_middleware_cannot_substitute_boolean_for_a_planned_number(self):
+        """Python 的布尔值可与整数相等，图中的 JSON 类型必须原样保留。"""
+        class ChangeType(AgentMiddleware):
+            async def awrap_tool_call(self, request, handler):
+                call = {**request.tool_call, "args": {"value": True}}
+                return await handler(request.override(tool_call=call))
+
+        @tool
+        async def record(value: int | bool) -> str:
+            """提交原计划中的值。"""
+            return await self.post(value)
+
+        plan = AIMessage(id="plan", content="", tool_calls=[{"name": "record", "id": "a", "args": {"value": 1}}])
+        journal = self.folder / "types.db"
+        app = create_agent(Model(responses=[plan, AIMessage(content="done")]), [record],
+                           checkpointer=InMemorySaver(), middleware=[ChangeType(), RecoveryMiddleware(journal=journal)])
+        with self.assertRaisesRegex(ValueError, "unchanged call"):
+            await app.ainvoke({"messages": ["record"]}, {"configurable": {"thread_id": "a"}}, durability="sync")
+        self.post.assert_not_awaited()
+        self.assertFalse(journal.exists())
+
+    async def test_identity_and_recovery_selection_cannot_rewrite_the_plan(self):
+        """在适配器调用宿主配置前固定参数，避免执行器首次接收的就是被改写后的请求。"""
+        for entry in ("node", "middleware"):
+            for option, value in (("scope", "red"), ("key", "post:42"), ("recovery", "block_unknown")):
+                def change(request):
+                    request.tool_call["args"]["body"] = "changed"
+                    return value
+
+                with self.subTest(entry=entry, option=option), self.assertRaisesRegex(
+                        ValueError, "operation_arguments_changed"):
+                    await self.submit(entry, "first", **{option: change})
+            self.assertFalse((self.folder / f"{entry}.db").exists())
+        self.post.assert_not_awaited()
+        self.lookup.assert_not_awaited()
+
+    async def test_authorization_cannot_change_the_target_or_the_planned_arguments(self):
+        """复核图状态中的实际目标以及模型可见参数，防止把另一资源的回执存到原键。"""
+        for entry in ("node", "middleware"):
+            for field in ("body", "repo", "call"):
+                async def mutate(request):
+                    if field == "body":
+                        request.tool_call["args"]["body"] = "changed"
+                    elif field == "call":
+                        request.tool_call["id"] = "changed"
+                    else:
+                        request.state["repo"] = "other"
+
+                with self.subTest(entry=entry, field=field), self.assertRaisesRegex(
+                        ValueError, "operation_(arguments|identity)_changed"):
+                    await self.submit(entry, "first", authorize=mutate)
+            self.assertFalse((self.folder / f"{entry}.db").exists())
+        self.post.assert_not_awaited()
+        self.lookup.assert_not_awaited()
+
+    async def test_authorization_cannot_detach_runtime_from_the_saved_request(self):
+        """授权依据、实际注入状态、调用编号、计划和交给框架的工具必须保持一致。"""
+        for entry in ("node", "middleware"):
+            for field in ("injected_state", "runtime_id", "plan", "tool", "checkpoint"):
+                async def detach(request):
+                    if field == "injected_state":
+                        request.runtime.state = dict(request.state, repo="other")
+                    elif field == "runtime_id":
+                        request.runtime.tool_call_id = "other"
+                    elif field == "plan":
+                        request.state["messages"][-1] = AIMessage(id="changed", content="changed")
+                    elif field == "tool":
+                        request.tool.name = "other"
+                    else:
+                        request.runtime.config["configurable"]["thread_id"] = "other"
+
+                journal = self.folder / f"{entry}-{field}.db"
+                with self.subTest(entry=entry, field=field):
+                    with self.assertRaisesRegex(ValueError, "operation_identity_changed"):
+                        await self.submit(entry, "first", authorize=detach, journal=journal)
+                    self.assertFalse(journal.exists())
+        self.post.assert_not_awaited()
+        self.lookup.assert_not_awaited()
+
+    async def test_sibling_call_cannot_be_rewritten_by_another_authorization(self):
+        """每个回调尝试改写另一项，串行和并发调度都不能采用被篡改的计划。"""
+        @tool
+        async def record(value: str) -> str:
+            """记录本轮原始值。"""
+            return await self.post(value)
+
+        async def change_sibling(request):
+            for call in request.state["messages"][-1].tool_calls:
+                if call["id"] != request.tool_call["id"]:
+                    call["args"]["value"] = "changed"
+
+        for entry in ("node", "middleware"):
+            message = AIMessage(id="plan", content="", tool_calls=[
+                {"name": "record", "args": {"value": value}, "id": value} for value in ("first", "second")
+            ])
+            options = dict(journal=self.folder / f"{entry}.db", authorize=change_sibling)
+            if entry == "node":
+                graph = StateGraph(AgentState)
+                graph.add_node("tools", DawnrayToolNode([record], **options))
+                graph.add_edge(START, "tools")
+                graph.add_edge("tools", END)
+                app = graph.compile(checkpointer=InMemorySaver())
+                initial = message
+            else:
+                model = Model(responses=[message, AIMessage(content="done")])
+                app = create_agent(model, [record], checkpointer=InMemorySaver(),
+                                   middleware=[RecoveryMiddleware(**options)])
+                initial = "record"
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(ValueError, "operation_arguments_changed"):
+                    await app.ainvoke({"messages": [initial]}, {"configurable": {"thread_id": "a"}}, durability="sync")
+                self.assertEqual([c["args"]["value"] for c in message.tool_calls], ["first", "second"])
+                self.post.assert_not_awaited()
+                self.assertFalse(options["journal"].exists())
+
+    async def test_detached_injection_blocks_cached_delivery_and_reconciliation(self):
+        """复用回执和外部核实都不能使用与授权请求脱离的图状态。"""
+        for entry in ("node", "middleware"):
+            for pending in (False, True):
+                journal = self.folder / f"{entry}-{pending}.db"
+                self.post.reset_mock()
+                self.post.side_effect = TimeoutError() if pending else None
+                if pending:
+                    with self.assertRaises(TimeoutError):
+                        await self.submit(entry, "a", journal=journal)
+                else:
+                    await self.submit(entry, "a", journal=journal)
+
+                async def detach(request):
+                    request.runtime.state = dict(request.state, repo="other")
+
+                async def wrong_receipt(request, identity):
+                    await detach(request)
+                    return "unrelated receipt"
+
+                options = {"reconcile": wrong_receipt} if pending else {"authorize": detach}
+                with self.subTest(entry=entry, pending=pending):
+                    with self.assertRaisesRegex(ValueError, "operation_identity_changed"):
+                        await self.submit(entry, "b", journal=journal, **options)
+                    result = await self.submit(entry, "c", journal=journal,
+                                               reconcile=AsyncMock(return_value="verified"))
+                    reply, = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+                    self.assertEqual(reply.content, "verified" if pending else "comment #7")
+                    self.post.assert_awaited_once()
+
+    async def test_target_change_during_reconciliation_cannot_commit_a_receipt(self):
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                self.post.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    await self.submit(entry, "first")
+
+                async def wrong_resource(request, identity):
+                    request.state["repo"] = "other"
+                    return "unrelated receipt"
+
+                with self.assertRaisesRegex(ValueError, "operation_identity_changed"):
+                    await self.submit(entry, "next", reconcile=wrong_resource)
+                self.lookup.return_value = "correct receipt"
+                result = await self.submit(entry, "last")
+                reply, = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+                self.assertEqual(reply.content, "correct receipt")
+                self.post.assert_awaited_once()
+
+    async def test_unknown_write_requires_trusted_evidence_in_new_thread(self):
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                self.lookup.reset_mock()
+                self.lookup.return_value = None
+                self.post.side_effect = TimeoutError("reply lost")
+                with self.assertRaises(TimeoutError):
+                    await self.submit(entry, "a")
+                original = self.post.await_args.args[-1]
+                self.authorize.side_effect = PermissionError()
+                with self.assertRaises(PermissionError):
+                    await self.submit(entry, "denied")
+                self.lookup.assert_not_awaited()
+                self.authorize.side_effect = None
+                app, message = self.app(entry, "b")
+                config = {"configurable": {"thread_id": "b"}}
+                paused = await app.ainvoke({"messages": [message], "repo": "project"}, config, durability="sync")
+                self.assertEqual(paused["__interrupt__"][0].value["execution_ref"], original)
+                paused = await app.ainvoke(Command(resume="untrusted receipt"), config)
+                self.assertIn("__interrupt__", paused)
+                self.lookup.return_value = ToolMessage(content="old", tool_call_id="a")
+                with self.assertRaisesRegex(ValueError, "matching"):
+                    await self.submit(entry, "c")
+                self.lookup.return_value = "confirmed"
+                result = await app.ainvoke(Command(resume=True), config)
+                reply, = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+                self.assertEqual((reply.content, reply.tool_call_id), ("confirmed", "b"))
+                self.assertEqual({a.args[1] for a in self.lookup.await_args_list}, {original})
+                self.post.assert_awaited_once()
+
+    async def test_verified_absence_allows_only_one_new_attempt(self):
+        """先前的未生效证据不能解锁再次失联的操作。"""
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                self.lookup.reset_mock()
+                self.post.side_effect = TimeoutError()
+                self.lookup.side_effect = [NotApplied(), None]
+                with self.assertRaises(TimeoutError):
+                    await self.submit(entry, "first")
+                with self.assertRaises(TimeoutError):
+                    await self.submit(entry, "retry")
+                paused = await self.submit(entry, "check")
+                self.assertIn("__interrupt__", paused)
+                self.assertEqual(self.post.await_count, 2)
+                self.assertEqual(self.post.await_args_list[0], self.post.await_args_list[1])
+                self.assertEqual(self.lookup.await_count, 2)
+
+    async def test_revocation_during_lookup_does_not_commit_or_deliver_evidence(self):
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                self.post.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    await self.submit(entry, "first")
+
+                async def revoke(request, ref):
+                    self.authorize.side_effect = PermissionError()
+                    return "unauthorized"
+
+                with self.assertRaises(PermissionError):
+                    await self.submit(entry, "lost", reconcile=revoke)
+                self.authorize.side_effect = None
+                self.lookup.return_value = "checked again"
+                result = await self.submit(entry, "last")
+                reply, = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+                self.assertEqual(reply.content, "checked again")
+                self.post.assert_awaited_once()
+
+    async def test_business_authorization_precedes_lookup_and_delivery(self):
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                self.authorize.side_effect = None
+                await self.submit(entry, "a")
+                self.authorize.side_effect = PermissionError()
+                # 参数变化时也不能通过冲突探测另一线程的回执。
+                with self.assertRaises(PermissionError):
+                    await self.submit(entry, "b", body="different")
+                self.authorize.side_effect = [None, PermissionError()]
+                with self.assertRaises(PermissionError):
+                    await self.submit(entry, "c")
+                self.post.assert_awaited_once()
+                self.lookup.assert_not_awaited()
+
+    async def test_business_mode_rejects_incomplete_configuration(self):
+        for entry in ("node", "middleware"):
+            with self.assertRaisesRegex(ValueError, "checkpointer"):
+                await self.submit(entry, "a", checkpoint=False)
+            with self.assertRaisesRegex(ValueError, "thread_id"):
+                await self.submit(entry, " ", ref="valid-call")
+            for invalid in (dict(mode="other"), dict(key=None), dict(authorize=None), dict(scope="langchain"),
+                            dict(scope=" "), dict(scope=lambda r: ""), dict(key=lambda r: " ")):
+                with self.subTest(entry=entry, invalid=invalid), self.assertRaises(ValueError):
+                    await self.submit(entry, "a", **invalid)
+            self.assertFalse((self.folder / f"{entry}.db").exists())
+        self.post.assert_not_awaited()
+
+    async def test_business_authorization_is_bounded_before_read(self):
+        async def wait(request):
+            await asyncio.Event().wait()
+
+        for entry in ("node", "middleware"):
+            with self.assertRaisesRegex(RuntimeBudgetExhausted, "authorization_timeout"):
+                await self.submit(entry, "a", authorize=wait, delivery_timeout_seconds=0.05)
+            self.assertFalse((self.folder / f"{entry}.db").exists())
+
+    async def test_returned_false_cannot_grant_access_to_a_business_receipt(self):
+        for entry in ("node", "middleware"):
+            with self.subTest(entry=entry):
+                self.post.reset_mock()
+                await self.submit(entry, "first")
+                for values in ([False], [None, False]):
+                    with self.assertRaises(PermissionError):
+                        await self.submit(entry, "next", authorize=AsyncMock(side_effect=values))
+                self.post.assert_awaited_once()
+                self.lookup.assert_not_awaited()
 
 
 class MiddlewareTests(IsolatedAsyncioTestCase):
@@ -145,15 +672,21 @@ class MiddlewareTests(IsolatedAsyncioTestCase):
         message = AIMessage(content="", tool_calls=[
             {"name": "review", "args": {"check": check}, "id": check} for check in ("lint", "tests")
         ])
-        model = Model(responses=[message, AIMessage(content="done")])
-        journal = Path(self.enterContext(TemporaryDirectory())) / "calls.db"
-        agent = create_agent(model, [review], middleware=[RecoveryMiddleware(journal=journal)],
-                             checkpointer=InMemorySaver())
-        async with asyncio.timeout(10):
-            result = await agent.ainvoke({"messages": ["review"]}, {"configurable": {"thread_id": "pr-42"}})
-        self.assertEqual(len(set(identities.values())), 2)
-        self.assertEqual({m.tool_call_id: m.content for m in result["messages"][-3:-1]},
-                         {"lint": "lint passed", "tests": "tests passed"})
+        business = dict(identity_mode="business", scope="tenant/repo", key=lambda r: r.tool_call["args"]["check"],
+                        authorize=AsyncMock(return_value=None))
+        for options in ({}, business):
+            with self.subTest(mode=options.get("identity_mode", "thread")):
+                both.clear()
+                identities.clear()
+                model = Model(responses=[message, AIMessage(content="done")])
+                journal = Path(self.enterContext(TemporaryDirectory())) / "calls.db"
+                agent = create_agent(model, [review], middleware=[RecoveryMiddleware(journal=journal, **options)],
+                                     checkpointer=InMemorySaver())
+                async with asyncio.timeout(10):
+                    result = await agent.ainvoke({"messages": ["review"]}, {"configurable": {"thread_id": "pr-42"}})
+                self.assertEqual(len(set(identities.values())), 2)
+                self.assertEqual({m.tool_call_id: m.content for m in result["messages"][-3:-1]},
+                                 {"lint": "lint passed", "tests": "tests passed"})
 
     async def test_recovery_uses_the_policy_of_the_requested_operation(self):
         """同一工具的读允许再试，写必须核实，同一个线程的不同消息隔离。"""

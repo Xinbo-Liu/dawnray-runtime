@@ -1,6 +1,7 @@
-"""在四种真实进程退出点分别验证五种接管条件，按外部记录计数。"""
+"""在真实进程退出点验证正常接手和拒绝恢复的条件，按外部记录计数。"""
 
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -12,7 +13,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
+from dawnray_runtime.errors import RuntimeExecutionInterrupted
 from dawnray_runtime.execution import NotApplied, ToolExecutor, ToolOutcomeUnknown
+from dawnray_runtime.identity import OperationTarget
+from dawnray_runtime.inspection import inspect_expired, read_tool_history
 from dawnray_runtime.snapshot import loads_snapshot
 from dawnray_runtime.sqlite import SQLiteJournal
 from dawnray_runtime.state import JobStatus
@@ -57,7 +61,8 @@ async def crash(folder, stage):
 
     async def save(journal, state, event, *, expected):
         await original(journal, state, event, expected=expected)
-        if (stage, event.kind) in {("complete", "tool_completed"), ("reconciled", "tool_reconciled")}:
+        if (stage, event.kind) in {("registered", "tool_started"), ("complete", "tool_completed"),
+                                   ("reconciled", "tool_reconciled")}:
             os._exit(42)
 
     with patch.object(SQLiteJournal, "save", save):
@@ -69,16 +74,46 @@ async def crash(folder, stage):
 
 
 class RecoveryMatrixTests(unittest.TestCase):
+    """在同一退出点上比较不同恢复条件，外部计数独立于执行日志。"""
+
+    def test_exit_after_registration_does_not_imply_dispatch(self):
+        """登记提交后立即退出，尚未进入处理器。读取和核实不能派发工具。"""
+        with TemporaryDirectory() as path:
+            folder = Path(path)
+            self.interrupt(folder, "registered")
+            self.assertFalse((folder / "service.db").exists())
+            asyncio.run(self.inspect_registered(folder))
+            self.assertFalse((folder / "service.db").exists())
+
+    def interrupt(self, folder, stage):
+        """每个真实退出点都必须命中，不能把任意崩溃视为成功。"""
+        mode = ["-I"] if sys.flags.isolated else []
+        worker = subprocess.run([sys.executable, *mode, "-B", __file__, "--worker", str(folder), stage], timeout=15)
+        self.assertEqual(worker.returncode, 42, stage)
+
+    async def inspect_registered(self, folder):
+        journal = folder / "journal.db"
+        options = dict(target=OperationTarget(scope="reviews", key="comment", tool="post", arguments={"text": "通过"}),
+                       authorize=AsyncMock(return_value=None), timeout_seconds=2)
+        history = await read_tool_history(journal, **options)
+        event, = history.events
+        self.assertEqual((event.kind, event.attempt.attempts), ("tool_started", 1))
+        lookup = AsyncMock(return_value=None)
+        with patch("dawnray_runtime.inspection.time", return_value=10**12):
+            result = await inspect_expired(journal, lookup=lookup, **options)
+        lookup.assert_awaited_once_with(event.attempt.execution_ref)
+        self.assertEqual((result.status, result.attempt_ref), ("unknown", event.attempt.attempt_ref))
+        self.assertEqual(await read_tool_history(journal, **options), history)
+
     def test_interrupted_workers(self):
-        """每个退出点只启动一次子进程，五个独立副本分别接管同一个故障现场。"""
+        """每个退出点只启动一次子进程，每种接管条件使用独立的现场副本。"""
         for stage in ("before", "after", "complete", "reconciled"):
             with TemporaryDirectory() as path:
                 original = Path(path)
-                mode = ["-I"] if sys.flags.isolated else []
-                worker = subprocess.run([sys.executable, *mode, "-B", __file__, "--worker", path, stage], timeout=15)
-                self.assertEqual(worker.returncode, 42, stage)
+                self.interrupt(original, stage)
                 self.assertEqual([saved for _, saved in effects(original)], [int(stage != "before")])
-                for condition in ("normal", "unknown", "deny", "conflict", "policy"):
+                for condition in ("normal", "unknown", "deny", "conflict", "policy",
+                                  "preview", "future", "corrupt", "changed"):
                     with self.subTest(stage=stage, condition=condition), TemporaryDirectory() as target:
                         folder = Path(target)
                         for db in original.glob("*.db"):
@@ -90,6 +125,37 @@ class RecoveryMatrixTests(unittest.TestCase):
         before = effects(folder)
         blocked = stage in {"before", "after"}
         unexpected = AsyncMock(side_effect=AssertionError("unexpected dispatch"))
+        if condition in {"preview", "future", "corrupt", "changed"}:
+            # 不能用空库代替读取失败。保留原操作键、提交序号和全部历史事件。
+            with closing(sqlite3.connect(folder / "journal.db")) as db:
+                version, raw = db.execute("SELECT version, snapshot FROM dawnray_snapshots").fetchone()
+                envelope = json.loads(raw)
+                if condition == "changed":
+                    # 数据本身仍是有效的 v1，未决写入却失去了回查要求，或已完成操作被换了执行标识。
+                    attempt = envelope["snapshot"]["jobs"][0]["calls"][0]
+                    if blocked:
+                        attempt["absent_through"] = attempt["attempts"]
+                    else:
+                        attempt["execution_ref"] = "another-execution"
+                    payload = json.dumps(envelope)
+                    loads_snapshot(payload)
+                else:
+                    bad = {"preview": envelope["snapshot"], "future": {**envelope, "format_version": 2},
+                           "corrupt": {**envelope, "snapshot": {}}}[condition]
+                    payload = json.dumps(bad)
+                with db:
+                    db.execute("UPDATE dawnray_snapshots SET snapshot=?", (payload,))
+                events = db.execute("SELECT * FROM dawnray_events ORDER BY version").fetchall()
+                reason = ("journal_snapshot_unsupported" if condition in {"preview", "future"}
+                          else "journal_read_failed")
+                with self.assertRaisesRegex(RuntimeExecutionInterrupted, reason):
+                    await execute(folder, unexpected, reconcile=unexpected)
+                unexpected.assert_not_called()
+                self.assertEqual(db.execute("SELECT version, snapshot FROM dawnray_snapshots").fetchall(),
+                                 [(version, payload)])
+                self.assertEqual(db.execute("SELECT * FROM dawnray_events ORDER BY version").fetchall(), events)
+            self.assertEqual(effects(folder), before)
+            return
         if condition == "deny":
             with self.assertRaises(PermissionError):
                 await execute(folder, unexpected, authorize=AsyncMock(side_effect=PermissionError()))
@@ -125,6 +191,13 @@ class RecoveryMatrixTests(unittest.TestCase):
         self.assertEqual(job.calls[0].attempts, len(rows))
         self.assertEqual(snapshot.tool_calls, len(rows))
         self.assertEqual({ref for ref, _ in rows}, {job.calls[0].reference})
+        history = await read_tool_history(folder / "journal.db", timeout_seconds=2, authorize=AsyncMock(return_value=None),
+                                          target=OperationTarget(scope="reviews", key="comment", tool="post",
+                                                                 arguments={"text": "通过"}))
+        starts = [e.attempt for e in history.events if e.kind == "tool_started"]
+        self.assertEqual([item.execution_ref for item in starts], [ref for ref, _ in rows])
+        self.assertEqual(len({item.attempt_ref for item in starts}), len(rows))
+        self.assertEqual(history.events[-1].attempt.attempt_ref, job.calls[0].attempt_ref)
 
 
 if __name__ == "__main__":

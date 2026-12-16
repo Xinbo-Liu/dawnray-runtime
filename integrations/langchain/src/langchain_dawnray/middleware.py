@@ -2,7 +2,7 @@
 
 from langchain.agents.middleware import AgentMiddleware
 
-from langchain_dawnray.node import _Recovery
+from langchain_dawnray._recovery import _Recovery
 
 
 class RecoveryMiddleware(_Recovery, AgentMiddleware):

@@ -16,6 +16,7 @@ from dawnray_runtime.native_model import (
     ModelTurn,
 )
 from dawnray_runtime.state import (
+    TOOL_RESULT_UNKNOWN,
     TRUNCATED_OUTPUT,
     CallRecord,
     JobStatus,
@@ -28,15 +29,16 @@ type CallCounter = Literal["model_calls", "tool_calls"]
 
 
 def unconfirmed_call(job: RuntimeJob) -> CallRecord | None:
-    """已关闭的任务不再参与恢复。批内至多一项已登记且没有回执。"""
+    """查找运行中任务的未决调用。已阻塞的任务通过 blocked_call 取得待核实的尝试。"""
     if job.status is not JobStatus.RUNNING:
         return None
-    return next((item for item in job.calls if item.unresolved), None)
+    record = job.pending_call
+    return record if record is not None and record.unresolved else None
 
 
 def block_unknown(job: RuntimeJob) -> RuntimeJob:
     """保留待核实的执行标识、尝试次数和同批未派发的后续步骤。"""
-    return replace(job, status=JobStatus.BLOCKED, reason="tool_result_unknown")
+    return replace(job, status=JobStatus.BLOCKED, reason=TOOL_RESULT_UNKNOWN)
 
 
 def update_job(
@@ -50,7 +52,22 @@ def update_job(
     if counter is not None and getattr(snapshot, counter) >= getattr(snapshot.limits, counter):
         raise RuntimeBudgetExhausted(counter + "_exhausted")
 
-    updated = operation(current)
+    return _adopt_job(snapshot, current, operation(current), counter)
+
+
+def settle_call(snapshot: RuntimeSnapshot, *, job_ref: str, previous: CallRecord,
+                updated: CallRecord) -> RuntimeSnapshot:
+    """核实仍在阻塞的原尝试。按采信证据后的任务状态检查并发额度，终态无需占用执行名额。"""
+    job = snapshot.job(job_ref)
+    if job.blocked_call != previous:
+        raise ValueError("unconfirmed_attempt_required")
+    return _adopt_job(snapshot, job, replace_call(job, previous=previous, updated=updated))
+
+
+def _adopt_job(snapshot: RuntimeSnapshot, current: RuntimeJob, updated: RuntimeJob,
+               counter: CallCounter | None = None) -> RuntimeSnapshot:
+    """正常执行和外部核实共用任务树变更，关闭后代和扣减额度都只处理一次。"""
+    reference = current.job_ref
     jobs = {job.job_ref: job for job in snapshot.jobs}
     jobs[reference] = updated
     prepared = current.response_context_json is None and updated.response_context_json is not None
@@ -95,16 +112,16 @@ def adopt_turn(job: RuntimeJob, *, turn: ModelTurn, calls: tuple[CallRecord, ...
 
 def replace_call(job: RuntimeJob, *, previous: CallRecord, updated: CallRecord) -> RuntimeJob:
     """仅推进当前记录。回执、工具消息与可能的任务终态一并提交。"""
-    if previous not in job.calls:
+    if previous != job.pending_call or previous.call != updated.call:
         raise RuntimeExecutionInterrupted("runtime_call_changed")
     calls = tuple(updated if item == previous else item for item in job.calls)
     result = updated.result
     if result is None:
-        return replace(job, calls=calls)
+        return replace(job, calls=calls, status=JobStatus.RUNNING, reason=None)
     reply = ModelMessage(role=MessageRole.TOOL, content_text=result.content_text,
                          tool_call_ref=updated.call.call_ref, tool_ref=updated.call.tool_ref)
     return replace(job, calls=calls, messages=(*job.messages, reply),
-                   status=result.outcome or job.status, outcome_json=result.outcome_json, reason=result.reason,
+                   status=result.outcome or JobStatus.RUNNING, outcome_json=result.outcome_json, reason=result.reason,
                    response_context_json=result.response_context_json or job.response_context_json)
 
 

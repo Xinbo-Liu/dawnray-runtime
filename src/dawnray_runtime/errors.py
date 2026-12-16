@@ -4,7 +4,7 @@ from dawnray_runtime.native_model import ModelInputCapacity
 
 
 class RuntimeBudgetExhausted(RuntimeError):
-    """只由原受理资源额度或绝对截止触发。"""
+    """调用额度耗尽、任务到期或限时操作超时。具体原因由异常消息给出。"""
 
 
 class RuntimeJobClosed(RuntimeError):
@@ -20,7 +20,7 @@ class ModelUnavailable(RuntimeError):
 
 
 class ModelResponseInvalid(ModelUnavailable):
-    """提供方已经明确拒绝本次响应，未采用正文或工具调用。"""
+    """模型响应违反交付约束，正文和工具调用均未被采纳。"""
 
     reason = "model_response_invalid"
 

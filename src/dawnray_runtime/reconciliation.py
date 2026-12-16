@@ -6,9 +6,10 @@ from time import time
 
 from dawnray_runtime.errors import RuntimeExecutionInterrupted
 from dawnray_runtime.execution_budget import execution_window, remaining_execution_seconds
-from dawnray_runtime.execution_ports import RuntimeAuthorizationPort, RuntimeJournalPort
+from dawnray_runtime.execution_ports import RuntimeAuthorizationPort, RuntimeJournalPort, require_authorized
 from dawnray_runtime.state import CallRecord, JobStatus, RuntimeEvent, RuntimeJob, RuntimeSnapshot, ToolResult
-from dawnray_runtime.transitions import replace_call, update_job
+from dawnray_runtime.tool_events import ToolEventKind, tool_event
+from dawnray_runtime.transitions import settle_call
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,11 +22,14 @@ async def reconcile_call(
     verify: Callable[[CallRecord], Awaitable[ToolResult | NotApplied | None]],
     journal: RuntimeJournalPort, authorization: RuntimeAuthorizationPort,
 ) -> RuntimeSnapshot:
-    """持有独占执行权的宿主在重启引擎前调用。未知结果不改状态，旧尝试不能解锁新尝试。"""
+    """由持有执行权的宿主核实指定尝试，回查前后均检查权限和剩余时间。
+
+    verify 返回 None 时保持阻塞，返回有效回执时保存结果，返回 NotApplied 时允许重新尝试。
+    本函数只提交决定。是否恢复执行由调用方根据返回的快照判断。
+    """
     job = snapshot.job(job_ref)
-    record = next((item for item in job.calls if item.unresolved), None)
-    if (job.status is not JobStatus.BLOCKED or job.reason != "tool_result_unknown"
-            or record is None or record.attempt_ref != attempt_ref):
+    record = job.blocked_call
+    if record is None or record.attempt_ref != attempt_ref:
         raise ValueError("unconfirmed_attempt_required")
     if job.parent_ref is not None and snapshot.job(job.parent_ref).status is not JobStatus.RUNNING:
         raise ValueError("parent_closed")
@@ -35,10 +39,10 @@ async def reconcile_call(
         remaining_execution_seconds(snapshot.deadline_unix - time())
 
     async with execution_window(snapshot.deadline_unix - time()):
-        await authorization.check(job)
+        await require_authorized(authorization.check(job))
         check_deadline()
         evidence = await verify(record)
-        await authorization.check(job)
+        await require_authorized(authorization.check(job))
         check_deadline()
         if evidence is None:
             return snapshot
@@ -61,7 +65,7 @@ def _apply_evidence(snapshot: RuntimeSnapshot, job: RuntimeJob, record: CallReco
     job_ref = job.job_ref
     if type(evidence) is NotApplied:
         updated = replace(record, absent_through=record.attempts)
-        event = RuntimeEvent("tool_not_applied", job_ref, record.call.call_ref)
+        event = tool_event(ToolEventKind.NOT_APPLIED, job_ref, updated)
     elif type(evidence) is ToolResult and not evidence.rejected:
         # 原生工具由受信任的宿主重建完整回执。单项执行器只接收文本，终态由引擎决定。
         if snapshot.host_operation:
@@ -69,12 +73,8 @@ def _apply_evidence(snapshot: RuntimeSnapshot, job: RuntimeJob, record: CallReco
                 raise ValueError("invalid_reconciliation_evidence")
             evidence = replace(evidence, outcome=JobStatus.COMPLETED, outcome_json="{}")
         updated = replace(record, result=evidence)
-        event = RuntimeEvent("tool_reconciled", job_ref, record.call.call_ref, evidence.record_json)
+        event = tool_event(ToolEventKind.RECONCILED, job_ref, updated)
     else:
         raise ValueError("invalid_reconciliation_evidence")
-    # 只在内存中解除当前尝试的阻断，按正常回执路径同步处理终态、答复上下文和后代。
-    resumed = replace(job, status=JobStatus.RUNNING, reason=None)
-    ready = replace(snapshot, jobs=tuple(resumed if item is job else item for item in snapshot.jobs))
-    proposed = update_job(ready, reference=job_ref,
-                          operation=lambda current: replace_call(current, previous=record, updated=updated))
+    proposed = settle_call(snapshot, job_ref=job_ref, previous=record, updated=updated)
     return proposed, event

@@ -49,6 +49,11 @@ class ToolOperation:
             if len(set(values)) != len(values):
                 raise ValueError("工具操作策略引用重复")
 
+    @property
+    def retry_safe(self) -> bool:
+        """声明该操作是否允许自动重试。恢复时还须核对原计划和当前可用范围。"""
+        return self.recovery == "safe_retry"
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolSpec:
@@ -120,17 +125,22 @@ class ToolSpec:
         properties[self.selector]["enum"] = [op.operation_id for op in operations]
         return replace(self, operations=operations, parameters_json=dumps_canonical_json(parameters))
 
-    def select(self, offered: ToolSpec, *, child: bool) -> ToolSpec | None:
-        """宿主可选取已登记操作。替换参数约束或操作策略的同名定义不可用。"""
+    def accepts(self, offered: ToolSpec) -> bool:
+        """核对工具身份、生命周期、参数和操作策略，允许选取已登记操作的子集。"""
         if (not self.lifecycle_allows_calls or not offered.lifecycle_allows_calls
                 or self.tool_ref != offered.tool_ref or self.selector != offered.selector):
+            return False
+        if self is offered:
+            return True
+        if any(op not in self.operations for op in offered.operations):
+            return False
+        subset = self.for_operations(*(op.operation_id for op in offered.operations))
+        return subset.parameters_json == offered.parameters_json
+
+    def select(self, offered: ToolSpec, *, child: bool) -> ToolSpec | None:
+        """先比对已登记的操作和参数约束，再从子任务范围中移除不可委派的操作。"""
+        if not self.accepts(offered):
             return None
-        if self is not offered:
-            if any(op not in self.operations for op in offered.operations):
-                return None
-            subset = self.for_operations(*(op.operation_id for op in offered.operations))
-            if subset.parameters_json != offered.parameters_json:
-                return None
         if not child:
             return offered
         allowed = [op.operation_id for op in offered.operations if op.delegatable]
@@ -144,7 +154,7 @@ class ToolSpec:
     def retry_safe(self, arguments_json: str, *, operation_id: str | None = None) -> bool:
         """恢复时须匹配原计划的操作，其他操作不能借出重试许可。"""
         operation = self.selected_operation(read_json_object(arguments_json))
-        return (self.lifecycle_allows_calls and operation is not None and operation.recovery == "safe_retry"
+        return (self.lifecycle_allows_calls and operation is not None and operation.retry_safe
                 and (operation_id is None or operation.operation_id == operation_id))
 
     def model_definition(self) -> ToolDefinition:
@@ -210,7 +220,11 @@ def validate_tool_bindings(declared_references: Iterable[str], references: Itera
         if reference in bound:
             raise ToolCatalogError(reference, "duplicate_binding", "工具执行绑定重复")
         bound.add(reference)
-    declared = set(declared_references)
+    declared: set[str] = set()
+    for reference in declared_references:
+        if reference in declared:
+            raise ToolCatalogError(reference, "duplicate_tool", "工具身份重复")
+        declared.add(reference)
     if missing := declared - bound:
         raise ToolCatalogError(min(missing), "missing_binding", "工具定义缺少执行绑定")
     if unexpected := bound - declared:

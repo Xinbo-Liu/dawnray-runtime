@@ -1,0 +1,81 @@
+{
+  "format_version": 1,
+  "snapshot": {
+    "deadline_unix": 2000000000.0,
+    "delegations": 0,
+    "host_operation": true,
+    "jobs": [
+      {
+        "calls": [
+          {
+            "absent_through": 0,
+            "attempts": 1,
+            "call": {
+              "arguments_json": "{\"pr\":42}",
+              "call_ref": "pending",
+              "tool_ref": "comment"
+            },
+            "execution_ref": "call_14964ae0e57249c48fd104739df4539f",
+            "operation_id": "execute",
+            "result": null,
+            "retry_safe": false
+          }
+        ],
+        "correcting_response": false,
+        "created_by_call_ref": null,
+        "depth": 0,
+        "folded_message_indices": [],
+        "goal": "comment",
+        "incomplete_output": false,
+        "initial_message_count": 1,
+        "job_ref": "operation_9d62f22373d96e26b5af82d5ac523a507a412cf522cdc651342197a84f1aa607",
+        "messages": [
+          {
+            "content_text": "comment",
+            "continuation_state": null,
+            "role": "user",
+            "tool_call_ref": null,
+            "tool_calls": [],
+            "tool_ref": null
+          },
+          {
+            "content_text": "",
+            "continuation_state": null,
+            "role": "assistant",
+            "tool_call_ref": null,
+            "tool_calls": [
+              {
+                "arguments_json": "{\"pr\":42}",
+                "call_ref": "pending",
+                "tool_ref": "comment"
+              }
+            ],
+            "tool_ref": null
+          }
+        ],
+        "model_inflight": false,
+        "omitted_message_indices": [],
+        "outcome_json": null,
+        "parent_ref": null,
+        "reason": null,
+        "required_message_indices": [
+          0
+        ],
+        "response_context_json": null,
+        "role": "coordinator",
+        "status": "running"
+      }
+    ],
+    "limits": {
+      "active_children": 2,
+      "delegation_depth": 2,
+      "delegations": 4,
+      "input_bytes": 262144,
+      "model_calls": 96,
+      "tool_calls": 192
+    },
+    "model_calls": 0,
+    "root_ref": "operation_9d62f22373d96e26b5af82d5ac523a507a412cf522cdc651342197a84f1aa607",
+    "tool_calls": 1
+  }
+}

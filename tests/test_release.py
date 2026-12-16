@@ -18,6 +18,22 @@ _VERIFY = runpy.run_path(str(_SCRIPTS / "verify_release.py"))
 class ReleasePolicyTests(unittest.TestCase):
     """在临时文件中演练从内部验收到公开版本的切换。"""
 
+    def test_guides_run_python_examples_in_order_and_skip_prose(self) -> None:
+        """安装说明可以只有命令。出现 Python 示例时，同一文档按顺序自测。"""
+        guide = _VERIFY["guide"]
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            path = Path(directory) / "README.md"
+            path.write_text("# Install\n\n```sh\npython -m pip install .\n```\n", encoding="utf-8")
+            self.assertFalse(guide(path))
+            path.write_text("```python  \nvalue = 41\n```\n\nExample\n\n```python\nresult = value + 1\n```\n",
+                            encoding="utf-8")
+            namespace = {}
+            exec(guide(path), namespace)
+            self.assertEqual(namespace["result"], 42)
+            path.write_text("```python\nassert False\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "README.md"):
+                guide(path)
+
     def test_adapter_must_have_the_same_version_and_exact_pin(self) -> None:
         check = _BUILD["check_adapter_version"]
         with TemporaryDirectory() as directory:
@@ -47,6 +63,11 @@ class ReleasePolicyTests(unittest.TestCase):
                b"Requires-Dist: dawnray-runtime==1.2.3\n\nGuide")
         for kind in ("wheel", "sdist"):
             self.assertEqual(check(raw, files, kind, adapter_version="1.2.3"), {})
+            # 源码和包内元数据即使彼此一致，也不能含第二个放宽的运行时依赖。
+            extra = files["pyproject.toml"].replace(b'1.2.3"]', b'1.2.3","Dawnray_Runtime>=1"]')
+            duplicate = raw.replace(b"\n\nGuide", b"\nRequires-Dist: Dawnray_Runtime>=1\n\nGuide")
+            with self.assertRaisesRegex(ValueError, "adapter version"):
+                check(duplicate, {**files, "pyproject.toml": extra}, kind, adapter_version="1.2.3")
             for broken in (raw.replace(b"==1.2.3", b">=1.2.3"), raw.replace(b"Version: 1.2.3", b"Version: 1.2.4")):
                 with self.assertRaises(ValueError):
                     check(broken, files, kind, adapter_version="1.2.3")
@@ -78,28 +99,30 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual(urls["Documentation"], base + "/README.md")
             self.assertEqual(urls["Changelog"], base + "/CHANGELOG.md")
 
-    def test_release_documents_follow_the_current_version(self) -> None:
-        check = _BUILD["check_release_docs"]
+    def test_release_classifier_and_first_changelog_entry_match_the_version(self) -> None:
+        """GitHub 取首节作为发布说明，历史小节的版本和阶段可以不同。"""
+        check = _BUILD["check_release_metadata"]
         with TemporaryDirectory() as directory:
             root = Path(directory)
             files = {
-                "README.md": "Python · Beta\n",
-                "README.zh-CN.md": "标准库 · Beta\n",
-                "PYPI.md": "MIT · Beta\n",
                 "CHANGELOG.md": "# Changelog\n\n## 0.1.0b1 · Beta\n\nNew features\n\n## 0.1.0a6 · Alpha\n",
-                "pyproject.toml": ('[project]\nversion = "0.1.0b1"\nreadme = "PYPI.md"\n'
+                "pyproject.toml": ('[project]\nversion = "0.1.0b1"\n'
                                    'classifiers = ["Development Status :: 4 - Beta"]\n'),
             }
             for name, text in files.items():
                 (root / name).write_text(text, encoding="utf-8")
             check(root, "Beta")
-            for name, text in files.items():
-                with self.subTest(name=name):
-                    stale = text.replace("0.1.0b1", "0.1.0b2") if name == "CHANGELOG.md" else text.replace("Beta", "Alpha")
+            for name, source, replacement in (
+                ("CHANGELOG.md", "0.1.0b1", "0.1.0b2"),
+                ("CHANGELOG.md", "Beta", "Stable"),
+                ("pyproject.toml", "4 - Beta", "3 - Alpha"),
+            ):
+                with self.subTest(name=name, replacement=replacement):
+                    stale = files[name].replace(source, replacement)
                     (root / name).write_text(stale, encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, name):
                         check(root, "Beta")
-                    (root / name).write_text(text, encoding="utf-8")
+                    (root / name).write_text(files[name], encoding="utf-8")
 
 
 class ReleaseTests(unittest.TestCase):
@@ -202,6 +225,23 @@ class ReleaseTests(unittest.TestCase):
                     check(self.root, self.archive, "sample-1")
                 target.write_bytes(data)
         (self.root / "tests/test_new.py").write_bytes(b"assert True")
+        with self.assertRaisesRegex(ValueError, "source mismatch"):
+            check(self.root, self.archive, "sample-1")
+
+    def test_source_checks_nested_projects_without_scanning_virtual_environments(self):
+        """新接入包沿用自己的源码目录，开发环境不属于发行归档。"""
+        package = self.root / "integrations/another"
+        (package / "lib/adapter").mkdir(parents=True)
+        (package / ".venv").mkdir()
+        (package / ".venv/installed.py").write_text("local = 1")
+        paths = ["integrations/another/pyproject.toml", "integrations/another/lib/adapter/__init__.py"]
+        with ZipFile(self.archive, "a") as archive:
+            for name in paths:
+                (self.root / name).write_bytes(b"")
+                archive.writestr(f"sample-1/{name}", b"")
+        check = _VERIFY["checked_source"]
+        check(self.root, self.archive, "sample-1")
+        (package / "lib/forgotten.py").write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "source mismatch"):
             check(self.root, self.archive, "sample-1")
 

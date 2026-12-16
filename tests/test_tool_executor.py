@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
@@ -25,6 +26,20 @@ class ToolExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def execute(self, **options):
         return await ToolExecutor(self.path).execute(**(self.operation | options))
 
+    @contextmanager
+    def deny_after_registration(self, error):
+        """以真实尝试提交为界撤权，避免把授权调用次数当作派发状态。"""
+        original = SQLiteJournal.save
+        authorize = AsyncMock(return_value=None)
+
+        async def save(journal, state, event, *, expected):
+            await original(journal, state, event, expected=expected)
+            if event.kind == "tool_started":
+                authorize.side_effect = error
+
+        with patch.object(SQLiteJournal, "save", save):
+            yield authorize
+
     async def test_cached_receipt_requires_same_intent_and_current_authority(self):
         self.assertEqual(await self.execute(), "comment 7")
         self.assertEqual(await self.execute(arguments={"body": ["ok"], "action": "post"}), "comment 7")
@@ -37,6 +52,44 @@ class ToolExecutionTests(unittest.IsolatedAsyncioTestCase):
         await self.execute(scope="another")
         self.assertEqual(self.invoke.await_count, 2)
         self.assertNotEqual(*self.invoke.await_args_list)
+
+    async def test_read_requires_permission_before_opening_or_comparing_intent(self):
+        """直接调用执行器也不能靠参数冲突探测业务记录。"""
+        for invalid in (False, True, "denied"):
+            with self.subTest(invalid=invalid), self.assertRaises(PermissionError):
+                await self.execute(authorize=AsyncMock(return_value=invalid))
+        self.assertFalse(self.path.exists())
+        self.invoke.assert_not_awaited()
+        await self.execute()
+        deny = AsyncMock(side_effect=PermissionError("denied"))
+        with self.assertRaisesRegex(PermissionError, "denied"):
+            await self.execute(arguments={"action": "other"}, authorize=deny)
+        deny.assert_awaited_once()
+        with self.assertRaises(PermissionError):
+            await self.execute(authorize=AsyncMock(side_effect=[None, False]))
+        self.invoke.assert_awaited_once()
+
+    async def test_input_mutation_after_planning_cannot_dispatch_or_return_a_receipt(self):
+        for phase in ("authorize", "validate", "cached"):
+            args = {"items": [1]}
+            options = dict(key=phase, arguments=args)
+            if phase == "cached":
+                await self.execute(**options)
+            self.invoke.reset_mock()
+
+            def mutate():
+                args["items"][0] = True  # JSON 中的 1 与 true 是不同的操作参数。
+
+            async def access():
+                mutate()
+
+            if phase == "validate":
+                options["validate"] = mutate
+            else:
+                options["authorize"] = access
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "operation_arguments_changed"):
+                await self.execute(**options)
+            self.invoke.assert_not_awaited()
 
     async def test_unknown_then_reconciled(self):
         self.invoke.side_effect = TimeoutError()
@@ -92,14 +145,20 @@ class ToolExecutionTests(unittest.IsolatedAsyncioTestCase):
             """宿主应用自己的拒绝异常。"""
 
         for error in (PermissionError, AccessDenied, RuntimeExecutionInterrupted):
-            for check in (2, 3):
-                key = f"{error.__name__}-{check}"
+            for phase in ("read", "validated", "registered"):
+                key = f"{error.__name__}-{phase}"
                 with self.subTest(key=key):
                     self.invoke.reset_mock()
                     denied = error("denied")
-                    auth = AsyncMock(side_effect=[None] * (check - 1) + [denied])
-                    with self.assertRaises(error) as caught:
-                        await self.execute(key=key, authorize=auth)
+                    with self.deny_after_registration(denied) as auth, self.assertRaises(error) as caught:
+                        if phase == "read":
+                            auth.side_effect = denied
+
+                        def validated():
+                            if phase == "validated":
+                                auth.side_effect = denied
+
+                        await self.execute(key=key, authorize=auth, validate=validated)
                     self.assertIs(caught.exception, denied)
                     self.invoke.assert_not_called()
                     lookup = AsyncMock(side_effect=AssertionError("未派发，无需外部核实"))
@@ -111,12 +170,11 @@ class ToolExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.invoke.side_effect = PermissionError()
         with self.assertRaises(PermissionError):
             await self.execute(recovery="safe_retry")
-        auth = AsyncMock(side_effect=[None, PermissionError()])
         with self.assertRaises(PermissionError):
-            await self.execute(authorize=auth, recovery="safe_retry")
-        auth = AsyncMock(side_effect=[None, None, RuntimeExecutionInterrupted("denied")])
-        with self.assertRaisesRegex(RuntimeExecutionInterrupted, "denied"):
-            await self.execute(authorize=auth, recovery="safe_retry")
+            await self.execute(authorize=AsyncMock(side_effect=PermissionError()), recovery="safe_retry")
+        with self.deny_after_registration(RuntimeExecutionInterrupted("denied")) as auth:
+            with self.assertRaisesRegex(RuntimeExecutionInterrupted, "denied"):
+                await self.execute(authorize=auth, recovery="safe_retry")
         with self.assertRaises(ToolOutcomeUnknown):
             await self.execute()
         self.invoke.assert_awaited_once()
@@ -130,8 +188,7 @@ class ToolExecutionTests(unittest.IsolatedAsyncioTestCase):
                 validate = Mock()
                 options = dict(key=phase, recovery=policy, invoke=invoke, validate=validate)
                 if phase == "denied":
-                    auth = AsyncMock(side_effect=[None, None, PermissionError()])
-                    with self.assertRaises(PermissionError):
+                    with self.deny_after_registration(PermissionError()) as auth, self.assertRaises(PermissionError):
                         await self.execute(authorize=auth, **options)
                 else:
                     with self.assertRaises(TimeoutError):
@@ -192,10 +249,23 @@ class ToolExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(SQLiteJournal, "save", observe):
             async with asyncio.timeout(5):
-                for _ in range(2):
-                    with self.assertRaisesRegex(RuntimeBudgetExhausted, "delivery_timeout"):
-                        await executor.execute(**self.operation, authorize=delayed)
-        self.assertEqual(deliveries, [1, 1])
+                with self.assertRaisesRegex(RuntimeBudgetExhausted, "delivery_timeout"):
+                    await executor.execute(**self.operation, authorize=delayed)
+                with self.assertRaisesRegex(RuntimeBudgetExhausted, "authorization_timeout"):
+                    await executor.execute(**self.operation, authorize=delayed)
+                # 缓存命中时允许读取，仍须限时检查交付权限。
+                first = True
+
+                async def hang_on_delivery():
+                    nonlocal first
+                    if first:
+                        first = False
+                        return
+                    await delayed()
+
+                with self.assertRaisesRegex(RuntimeBudgetExhausted, "delivery_timeout"):
+                    await executor.execute(**self.operation, authorize=hang_on_delivery)
+        self.assertEqual(deliveries, [1, 1, 1])
         self.assertEqual(await self.execute(), "comment 7")
         self.invoke.assert_awaited_once()
 

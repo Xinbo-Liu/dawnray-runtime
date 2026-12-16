@@ -1,6 +1,6 @@
 # Field notes on recovering tool calls
 
-Each article includes a reproducible experiment and a Chinese summary. The examples use local data and run without paid API calls. Install the packages from [PyPI](../README.md#installation) as shown in each article. The scripts and tests are in the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip). Run the commands from its extracted root.
+Each article includes a reproducible experiment and a Chinese summary. The examples use local data and run without paid API calls. Run each article's commands from the repository root in a fresh virtual environment. For a published version, use the scripts and tests from its [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases). See [installation](../README.md#installation) for package choices.
 
 | Question                                                              | Experiment                                                 |
 |-----------------------------------------------------------------------|------------------------------------------------------------|
@@ -23,7 +23,7 @@ For the [LangChain community](https://www.langchain.com/join-community), use the
 
 ## 中文实验导读
 
-各篇文章的命令会从 [PyPI](../README.zh-CN.md#安装) 安装所需的包。脚本和测试文件在 [Beta 2 源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip)中，解压后请在项目根目录运行。
+请在独立的虚拟环境里，从仓库根目录执行各篇文章中的命令。使用发行包时，请选择同一[发布页](https://github.com/Xinbo-Liu/dawnray-runtime/releases)的完整源码压缩包，解压后从项目根目录运行配套脚本和测试。安装方式见[安装说明](../README.zh-CN.md#安装)。
 
 可以从[进程退出对照实验](worker-exit.md)开始，接着看[检查点与幂等键](retries-and-checkpoints.md)、[业务身份](operation-identity.md)和[原图接入](existing-graph.md)。另有 [MCP](../integrations/mcp/README.md)、[OpenAI Agents SDK](../integrations/openai/README.md)、[CrewAI](../integrations/crewai/README.md) 及[本地 Qwen](../integrations/qwen/README.md) 的接入示例。行业案例包括[研究报告](../docs/research.md)和[支付超时](payment-timeout.md)。
 

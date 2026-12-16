@@ -1,9 +1,9 @@
 # OpenAI Agents SDK
 
-Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the demo script. From its root, install the packages from PyPI and run the demo in a fresh Python 3.12 environment.
+Run the demo from the repository root in a fresh Python 3.12 environment. The command installs the local runtime and the optional dependencies for this example.
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2 "openai-agents~=0.27.0" "pydantic>=2.12,<3"
+python -m pip install . "openai-agents~=0.27.0" "pydantic>=2.12,<3"
 python integrations/openai/demo.py
 ```
 

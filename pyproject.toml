@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dawnray-runtime"
-version = "0.1.0b2"
+version = "0.1.0b3"
 description = "Recover interrupted agent tool calls with durable receipts and per-operation retry policies"
 readme = "PYPI.md"
 keywords = ["agents", "asyncio", "tool-calling", "recovery", "idempotency"]

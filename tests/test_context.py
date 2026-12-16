@@ -242,16 +242,16 @@ class ContextTests(unittest.TestCase):
                 old = ToolCall(call_ref="old", tool_ref="reader", arguments_json=json.dumps({"text": "原参数" * 10000}))
                 recent = ToolCall(call_ref="old" if corruption == "reused_call" else "recent", tool_ref="reader")
                 job = RuntimeJob("root", goal.content_text, (goal,))
-                job = replace(job, messages=(goal, ModelMessage(role=MessageRole.ASSISTANT, tool_calls=(old,)),
+                history = (goal, ModelMessage(role=MessageRole.ASSISTANT, tool_calls=(old,)),
                     ModelMessage(role=MessageRole.TOOL, tool_call_ref=old.call_ref,
                                  tool_ref="different" if corruption == "wrong_tool" else old.tool_ref,
                                  content_text="旧结果"),
                     ModelMessage(role=MessageRole.ASSISTANT, tool_calls=(recent,)),
                     ModelMessage(role=MessageRole.TOOL, tool_call_ref=recent.call_ref, tool_ref=recent.tool_ref,
-                                 content_text="新结果")))
+                                 content_text="新结果"))
                 reason = "工具返回与原调用身份或名称不匹配" if corruption == "wrong_tool" else "模型请求重复采用同一工具调用"
                 with self.assertRaisesRegex(ValueError, reason):
-                    project_model_request(job, _READBACK, 32000)
+                    replace(job, messages=history, omitted_message_indices=(1, 2))
 
     def test_compaction_survives_snapshot_and_keeps_prefix_when_messages_are_appended(self) -> None:
         """一次折叠留出后续空间，恢复后追加小交换不重新改写已提交的模型前缀。"""

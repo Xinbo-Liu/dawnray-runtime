@@ -1,4 +1,4 @@
-"""校验同一组发行文件，在临时环境中离线安装 wheel 并执行源码发行包内的测试和示例。"""
+"""核对发行文件，在隔离环境中离线验证核心包，按需安装适配器及框架依赖。"""
 
 import argparse
 import hashlib
@@ -44,10 +44,19 @@ def checked_source(root: Path, source: Path, prefix: str) -> dict[str, bytes]:
         target = root / path
         if not target.is_file() or target.read_bytes().replace(b"\r\n", b"\n") != data.replace(b"\r\n", b"\n"):
             raise ValueError(f"source mismatch: {path}")
-    for folder in ("src", "scripts", "tests", "examples"):
+    # 从归档里的 Python 文件和最近的项目根推导源码目录，覆盖适配包及其测试，避开本地虚拟环境。
+    suffixes = {".py", ".pyi", ".typed"}
+    folders = set()
+    for member in map(Path, files):
+        if member.suffix not in suffixes:
+            continue
+        project = next((p for p in member.parents if (p / "pyproject.toml").as_posix() in files), Path())
+        relative = member.relative_to(project)
+        if len(relative.parts) > 1:
+            folders.add(project / relative.parts[0])
+    for folder in folders:
         for extra in (root / folder).rglob("*"):
-            if (extra.is_file() and extra.suffix in {".py", ".pyi", ".typed"}
-                    and extra.relative_to(root).as_posix() not in files):
+            if extra.is_file() and extra.suffix in suffixes and extra.relative_to(root).as_posix() not in files:
                 raise ValueError(f"source mismatch: {extra.name}")
     return files
 
@@ -67,8 +76,9 @@ def check_metadata(raw: bytes, files: dict[str, bytes], kind: str, *,
     }
     dependencies = project.get("dependencies", [])
     if adapter_version is not None:
+        pins = [d for d in dependencies if re.match(r"(?i)^dawnray[-_.]+runtime(?![\w.-])", d.strip())]
         if (project["name"] != "langchain-dawnray" or project["version"] != adapter_version
-                or f"dawnray-runtime=={adapter_version}" not in dependencies):
+                or pins != [f"dawnray-runtime=={adapter_version}"]):
             raise ValueError("adapter version mismatch")
     elif dependencies:
         raise ValueError(f"unexpected {kind} metadata")
@@ -198,8 +208,24 @@ def check_adapter(dist: Path, version: str, files: dict[str, bytes], temp: Path)
     return wheel, source
 
 
+def guide(path: Path) -> str:
+    """按行提取同一文档的 Python 示例。纯说明返回空串，未闭合的代码块须明确报错。"""
+    lines = iter(path.read_text(encoding="utf-8").splitlines())
+    snippets = []
+    for line in lines:
+        if not re.fullmatch(r"```\s*python\s*", line):
+            continue
+        for source in lines:
+            if source.rstrip() == "```":
+                break
+            snippets.append(source)
+        else:
+            raise ValueError(f"unclosed Python example in {path.name}")
+    return "\n".join(snippets)
+
+
 def main() -> None:
-    """测试包内文档示例，避免源码目录或开发环境影响安装结果。"""
+    """从源码发行包运行测试、脚本和文档示例，导入临时环境中已安装的包。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter-dir", type=Path, help="Also check the adapter and install framework dependencies")
     args = parser.parse_args()
@@ -212,7 +238,7 @@ def main() -> None:
         source = extract_sdist(sdist, temp, f"{name.replace('-', '_')}-{version}")
         check_sdist(source, files, links)
         tests = source / "tests"
-        examples = sorted((source / "examples").glob("0*.py"))
+        examples = sorted((source / "examples").glob("[0-9]*.py"))
         if not any(tests.glob("test_*.py")) or not examples:
             raise ValueError("missing tests or examples")
         venv.create(temp / "env", with_pip=True)
@@ -229,14 +255,12 @@ def main() -> None:
         for example in examples:
             print(example.name, flush=True)
             run(str(example), isolated=False)
-        for doc in ("README.md", "README.zh-CN.md", "PYPI.md", "docs/integration.md", "docs/integration.zh-CN.md"):
-            text = (source / doc).read_text(encoding="utf-8")
-            # 接入指南按阅读顺序构建同一个应用，每份文档在独立的解释器中执行。
-            snippets = re.findall(r"```python\n(.*?)```", text, re.DOTALL)
-            if not snippets:
-                raise ValueError(f"missing Python example in {doc}")
-            print(doc, flush=True)
-            run("-c", "\n".join(snippets))
+        # 每份含示例的指南独立运行，避免其他文档的导入或变量掩盖缺失步骤。
+        guides = {source / project["readme"], *source.glob("README*.md"), *(source / "docs").rglob("*.md")}
+        for doc in sorted(guides):
+            if code := guide(doc):
+                print(f"{doc.parent.name}/{doc.name}", flush=True)
+                run("-c", code)
 
         if args.adapter_dir:
             adapter, checkout = check_adapter(args.adapter_dir.resolve(), version, files, temp)

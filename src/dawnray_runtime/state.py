@@ -10,10 +10,12 @@ from dawnray_runtime.native_model import (
     MessageRole,
     ModelMessage,
     ToolCall,
+    model_message_groups,
     read_json_object,
     validate_message_text,
 )
 
+TOOL_RESULT_UNKNOWN = "tool_result_unknown"
 TRUNCATED_OUTPUT = HostToolObservation("model_incomplete", "上一轮输出被截断，未作为完整回答交付。"
     "请按当前正文生成上下文，在单次输出预算内重新生成本次所需的完整输出，保留必要事实和限制；"
     "不要续写或引用刚才被截断的片段。")
@@ -54,7 +56,7 @@ class RuntimeLimits:
 
 @dataclass(frozen=True, slots=True)
 class ToolResult:
-    """分开保存模型反馈和领域收据。无领域收据时，拒绝标记区分未执行的请求与成功结果。"""
+    """分开保存模型反馈和领域回执。拒绝可能来自准入检查或处理器，不能据此断定请求未派发。"""
 
     content_text: str
     record_json: str = field(default="{}", repr=False)
@@ -87,9 +89,14 @@ class ToolResult:
             read_json_object(self.outcome_json)
 
 
+def attempt_reference(execution_ref: str, attempts: int) -> str:
+    """同一规则用于登记、核实与校验历史中的尝试标识。"""
+    return execution_ref + "_" + str(attempts)
+
+
 @dataclass(frozen=True, slots=True)
 class CallRecord:
-    """模型调用和耐久执行身份。完成结果可复用，未知结果不能默认重发。"""
+    """记录工具调用的操作、执行标识和尝试次数。已确认的回执可以复用，未决调用默认暂停。"""
 
     call: ToolCall
     operation_id: str | None = None
@@ -100,7 +107,7 @@ class CallRecord:
     absent_through: int = 0
 
     def __post_init__(self) -> None:
-        """只有绑定了操作的调用才能登记尝试。准入拒绝可以直接形成回执。"""
+        """只有绑定操作后才能登记尝试。absent_through 表示已确认未执行的最后一次尝试序号。"""
         if type(self.call) is not ToolCall or (self.result is not None and type(self.result) is not ToolResult):
             raise ValueError("runtime_call_invalid")
         if self.operation_id is not None and (not isinstance(self.operation_id, str) or not self.operation_id.strip()):
@@ -127,7 +134,7 @@ class CallRecord:
 
     @property
     def unresolved(self) -> bool:
-        """仅在派发后既无回执又未确认未执行时需要核实。"""
+        """已登记但尚无回执，且缺少覆盖全部尝试的未执行证明。登记本身不能证明服务已收到请求。"""
         return self.result is None and self.attempts > self.absent_through
 
     @property
@@ -139,15 +146,15 @@ class CallRecord:
 
     @property
     def reference(self) -> str:
-        """返回派发时登记的稳定执行身份。"""
+        """同一调用的重试和外部回查共用首次登记的执行标识。"""
         if self.execution_ref is None:
             raise ValueError("runtime_call_execution_ref_invalid")
         return self.execution_ref
 
     @property
     def attempt_ref(self) -> str:
-        """一次派发的耐久引用。安全重试保留调用身份并递增尝试序号。"""
-        return self.reference + "_" + str(self.attempts)
+        """为本次尝试绑定核实证据。每次重新登记都会递增序号，不能沿用上次的结论。"""
+        return attempt_reference(self.reference, self.attempts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +224,12 @@ class RuntimeJob:
         elif self.created_by_call_ref is not None:
             raise ValueError("runtime_root_origin_invalid")
         if self.calls:
+            if self.model_inflight:
+                raise ValueError("runtime_call_plan_invalid")
             self._validate_batch()
+        # 核实和交付回执都可能绕过模型请求。按任务验证完整历史，其他任务提交时无需再扫描。
+        pending = frozenset(item.call.call_ref for item in self.calls if item.result is None)
+        model_message_groups(self.messages, pending_refs=pending)
         if self.response_context_json is not None:
             read_json_object(self.response_context_json)
         if self.outcome_json is not None:
@@ -248,6 +260,19 @@ class RuntimeJob:
             if (message.tool_call_ref is None
                     or replies.pop(message.tool_call_ref, None) != (message.tool_ref, message.content_text)):
                 raise ValueError("runtime_call_reply_invalid")
+
+    @property
+    def pending_call(self) -> CallRecord | None:
+        """按计划顺序取首项没有回执的调用，后续调用不得越过它。"""
+        return next((record for record in self.calls if record.result is None), None)
+
+    @property
+    def blocked_call(self) -> CallRecord | None:
+        """仅返回因结果未知而阻塞的未决调用，供宿主按本次尝试核实。"""
+        if self.status is not JobStatus.BLOCKED or self.reason != TOOL_RESULT_UNKNOWN:
+            return None
+        record = self.pending_call
+        return record if record is not None and record.unresolved else None
 
     def record_for(self, call: ToolCall) -> CallRecord:
         """按本批次的原调用读取执行标识、重试资格与尝试序号。"""
@@ -284,15 +309,10 @@ class RuntimeSnapshot:
         root = by_ref[self.root_ref]
         if root.parent_ref is not None:
             raise ValueError("runtime_root_invalid")
-        # 只有宿主建立的独立操作可以省略模型。普通模型也可能恰好只发出一项调用。
         if type(self.host_operation) is not bool:
             raise ValueError("runtime_snapshot_invalid")
-        if self.host_operation and (
-            len(self.jobs) != 1 or self.model_calls or root.model_inflight or root.incomplete_output
-            or root.response_context_json is not None or len(root.calls) != 1
-            or len(root.messages) != root.initial_message_count + 1 + int(root.calls[0].result is not None)
-        ):
-            raise ValueError("single_host_operation_required")
+        if self.host_operation:
+            self._validate_host_operation(root)
         if sum(job.parent_ref is not None and job.status is JobStatus.RUNNING for job in self.jobs
                ) > self.limits.active_children:
             raise ValueError("runtime_active_children_exceeded")
@@ -313,8 +333,31 @@ class RuntimeSnapshot:
                               (self.tool_calls, self.limits.tool_calls), (self.delegations, self.limits.delegations)):
             if type(used) is not int or not 0 <= used <= maximum:
                 raise ValueError("runtime_budget_invalid")
-        if self.delegations != len(origins) or sum(r.charges for job in self.jobs for r in job.calls) > self.tool_calls:
+        # 原生任务只保留当前批次的调用记录。单项宿主操作没有其他批次，额度必须逐次相符。
+        charges = sum(r.charges for job in self.jobs for r in job.calls)
+        if (self.delegations != len(origins) or sum(job.model_inflight for job in self.jobs) > self.model_calls
+                or charges > self.tool_calls or (self.host_operation and charges != self.tool_calls)):
             raise ValueError("runtime_budget_inconsistent")
+
+    def _validate_host_operation(self, root: RuntimeJob) -> None:
+        """单项工具没有模型收尾，任务终态与工具回执必须来自同一次提交。"""
+        if (len(self.jobs) != 1 or self.model_calls or root.model_inflight or root.incomplete_output
+                or root.correcting_response or root.response_context_json is not None or len(root.calls) != 1):
+            raise ValueError("single_host_operation_required")
+        record, = root.calls
+        result = record.result
+        if len(root.messages) != root.initial_message_count + 1 + int(result is not None):
+            raise ValueError("single_host_operation_required")
+        if root.status is JobStatus.COMPLETED:
+            if result is None or result.rejected or result.outcome is not JobStatus.COMPLETED:
+                raise ValueError("host_receipt_invalid")
+        elif root.outcome_json is not None or (result is not None and not result.rejected):
+            raise ValueError("host_receipt_invalid")
+        if root.status is JobStatus.RUNNING and root.reason is not None:
+            raise ValueError("host_operation_state_invalid")
+        needs_verification = record.unresolved and root.status is not JobStatus.RUNNING
+        if (root.reason == TOOL_RESULT_UNKNOWN or needs_verification) and root.blocked_call is None:
+            raise ValueError("host_operation_state_invalid")
 
     def job(self, reference: str) -> RuntimeJob:
         """按持久引用读取同一执行树中的根任务或子任务，不能读取其他执行树。"""

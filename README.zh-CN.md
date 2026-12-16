@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>让智能体在工具调用中断后核实结果、继续执行</strong><br>
-  Python 3.12+ · 核心包仅依赖标准库 · <a href="LICENSE">MIT</a> · <a href="https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2">0.1.0b2</a> · Beta
+  Python 3.12+ · 核心包仅依赖标准库 · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
@@ -26,21 +26,35 @@ Dawnray 为智能体保存每次工具调用的执行记录。任务恢复时，
 
 ## 安装
 
-在 Python 3.12 或更高版本的虚拟环境中，根据项目需要选择一条命令，从 PyPI 安装 **Beta 2**。
+使用 Python 3.12 或更高版本创建虚拟环境。在仓库根目录，根据接入方式选择一条命令。
 
-在 **Python 工具或智能体** 中使用 Dawnray，安装核心包 [dawnray-runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) 即可。
-
-```sh
-python -m pip install dawnray-runtime==0.1.0b2
-```
-
-使用 **LangChain 或 LangGraph** 时，直接安装 [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/)。pip 会自动安装同版核心包和两个框架。
+**Python 工具或智能体**只需安装核心包。
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install .
 ```
 
-[GitHub 发行文件与校验值](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2) · [离线安装与源码安装](docs/integration.zh-CN.md#安装)
+**LangChain 或 LangGraph** 需要同时安装适配器和同版核心包。
+
+```sh
+python -m pip install . ./integrations/langchain
+```
+
+使用发行包时，参见 [PyPI 与离线安装](docs/integration.zh-CN.md#安装)。升级前，请用原版本、原日志和原检查点[处理尚未结束的操作](docs/integration.zh-CN.md#快照格式与升级)。
+
+## 先验证一次写入中断
+
+从配套的源码仓库根目录或解压后的源码包根目录运行下方命令。示例只使用临时文件，不需要模型密钥，也不会访问 GitHub。单独安装的 wheel 不含该脚本。
+
+```sh
+python examples/07_lost_reply.py
+```
+
+看到 `Worker exits before reply` 表示评论已保存，进程按预期退出。父进程会自动重启工作进程。直接重发产生两条评论。手工回查和 Dawnray 都只保留原评论，各发送一次指向原编号的通知。Dawnray 显示 `Outcome unknown` 时，通知数应仍为零。
+
+[查看三组外部记录](docs/experiment.md#评论已发出但回执丢失) · [仅安装了 wheel 时运行单操作示例](docs/execution.md#在现有应用中执行一项操作)
+
+![进程重新启动，查到原评论后继续通知](docs/restart.gif)
 
 ## 选择接入方式
 
@@ -62,12 +76,8 @@ operations = (
 )
 ```
 
-[接入指南](docs/integration.zh-CN.md)介绍如何设置权限、[保存进度](docs/sqlite.md#单机持久化)和核实结果。同一操作只交给一个工作进程执行。恢复任务时，请沿用保存快照时的 Dawnray 版本。
+同一操作只交给一个执行者。[图适配器](integrations/langchain/README.md#中文说明)默认按线程隔离回执。跨线程接手时，设置 `identity_mode="business"`，并提供可信作用域、稳定业务键和授权回调。权限设置、[持久化](docs/sqlite.md#单机持久化)和结果核实见[接入指南](docs/integration.zh-CN.md)。
 
-## 故障恢复实测
-
-在[进程中断对照实验](docs/experiment.md#评论已发出但回执丢失)中，模拟服务保存评论后，进程立即退出。直接重发留下了两条评论。手工回查和 Dawnray 都只留下一条，并用原来的评论编号发送通知。
-
-![进程重新启动，查到原评论后继续通知](docs/restart.gif)
+如果写入回执丢失，可在操作到期前沿用原身份[恢复调用](docs/execution.md#恢复调用)。到期后若结果仍未确认，可[只读核实写入结果](docs/execution.md#核实过期写入)。核实不会重发请求，也不会恢复工作流。排查问题时可[查看工具历史](docs/sqlite.md#工具事件)。
 
 [跨进程恢复 LangGraph 工作流](integrations/langchain/examples/README.md) · [更多接入案例](community/README.md#中文实验导读) · [路线图](docs/roadmap.md#参与试用) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [发布流程](RELEASING.md)

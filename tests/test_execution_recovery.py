@@ -18,6 +18,7 @@ from dawnray_runtime.context import ModelRequestContext
 from dawnray_runtime.engine import RuntimeBudgetExhausted, RuntimeEngine
 from dawnray_runtime.errors import (
     ModelInputTooLarge,
+    ModelResponseInvalid,
     ModelUnavailable,
     RuntimeExecutionInterrupted,
 )
@@ -44,6 +45,7 @@ from dawnray_runtime.state import (
     RuntimeSnapshot,
     ToolResult,
 )
+from dawnray_runtime.tool_events import read_attempt
 from dawnray_runtime.tool_catalog import (
     ToolArgumentIssue,
     ToolCatalogError,
@@ -66,6 +68,14 @@ def turn(*calls: ToolCall, answer: str = "") -> ModelTurn:
 def snapshot() -> RuntimeSnapshot:
     """固定原受理截止及共享预算。"""
     return RuntimeConfiguration(timeout_seconds=600).start("task_test", "检索并回答")
+
+
+def request_payload(request: ModelRequest) -> str:
+    """完整登记保留中立请求的字段顺序和原文，未提供宿主观测时省略该字段。"""
+    data = asdict(request)
+    if request.host_observation is None:
+        del data["host_observation"]
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 class Journal:
@@ -160,7 +170,8 @@ class SnapshotTests(unittest.TestCase):
 
     def test_restore_rejects_missing_or_corrupted_execution_state(self) -> None:
         """已用额度和任务状态不能因快照字段异常而被静默重置。"""
-        data = json.loads(dumps_snapshot(replace(snapshot(), model_calls=1)))
+        envelope = json.loads(dumps_snapshot(replace(snapshot(), model_calls=1)))
+        data = envelope["snapshot"]
         job = data["jobs"][0]
         missing_counter = data.copy()
         del missing_counter["model_calls"]
@@ -171,10 +182,30 @@ class SnapshotTests(unittest.TestCase):
             {**data, "jobs": [{**job, "status": "unknown"}]},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
-                loads_snapshot(json.dumps(payload))
+                loads_snapshot(json.dumps({**envelope, "snapshot": payload}))
 
 
 class ExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unknown_nonrepeatable_write_does_not_require_a_live_catalog(self) -> None:
+        """未知写入本就禁止自动重发，目录暂不可用不能妨碍落库和外部核实。"""
+        journal = Journal(snapshot())
+        model = Model(lambda request: turn(call("write", "read")))
+        tools = Tools(safe=False, interrupt="write")
+        with self.assertRaises(asyncio.CancelledError):
+            await engine(journal, model, tools).run()
+        started = journal.value.jobs[0].calls[0]
+
+        def unavailable(job):
+            raise AssertionError("不能重新选择已禁止重试的操作")
+
+        tools.definitions = unavailable
+        tools.catalog.get = unavailable
+        result = await engine(journal, model, tools).run()
+        self.assertEqual((result.jobs[0].status, result.jobs[0].reason), (JobStatus.BLOCKED, "tool_result_unknown"))
+        self.assertEqual(result.jobs[0].calls[0], started)
+        self.assertEqual(journal.events[-1].kind, "job_blocked")
+        self.assertEqual(tools.calls, ["write"])
+
     async def test_rejection_is_atomic_and_the_next_call_remains_pending(self) -> None:
         """工具缺失、选择器和普通参数错误都在登记尝试前拒绝。恢复后只执行同批下一项。"""
         review = define_tool(
@@ -195,6 +226,10 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 rejected, pending = journal.value.jobs[0].calls
                 self.assertTrue(rejected.result.rejected)
                 self.assertEqual((rejected.execution_ref, rejected.attempts, rejected.unresolved), (None, 0, False))
+                event = journal.events[-1]
+                info = read_attempt(event)
+                self.assertEqual((info.execution_ref, info.attempt_ref, info.attempts, info.rejected),
+                                 (None, None, 0, True))
                 self.assertEqual((pending.state, journal.value.tool_calls, tools.calls), ("pending", 1, []))
                 with self.assertRaisesRegex(ValueError, "runtime_budget_inconsistent"):
                     replace(journal.value, tool_calls=0)
@@ -263,6 +298,138 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("tool_completed", [event.kind for event in journal.events])
                     self.assertEqual(resumed.tool_calls, 2)
 
+    async def test_model_scope_uses_the_job_that_was_just_authorized(self) -> None:
+        """登记下一轮时清空旧批次。依赖原批次的授权不能再让工具对模型可见。"""
+        class BatchScope(Tools):
+            def definitions(self, job):
+                return self.specs if job.calls or len(job.messages) == 1 else ()
+
+        journal, tools = Journal(snapshot()), BatchScope()
+        model = Model(lambda r: turn(call("one", "read")) if len(r.messages) == 1 else turn(answer="done"))
+        result = await engine(journal, model, tools).run()
+        first, last = model.requests
+        self.assertIn("read", {tool.tool_ref for tool in first.tools})
+        self.assertNotIn("read", {tool.tool_ref for tool in last.tools})
+        self.assertEqual((result.model_calls, tools.calls), (3, ["one"]))
+
+    async def test_model_rechecks_live_registration_before_generation(self) -> None:
+        """即使宿主仍授予原范围，已撤销的定义或绑定也不能出现在实际模型请求中。"""
+        for change in ("retired", "schema", "binding", "unavailable", "stable"):
+            with self.subTest(change=change):
+                tools = Tools()
+
+                class ChangingJournal(Journal):
+                    async def save(self, value, event, *, expected=None):
+                        await super().save(value, event, expected=expected)
+                        if event.kind != "model_started" or value.model_calls != 1:
+                            return
+                        read, = tools.specs
+                        if change == "binding":
+                            tools.bindings = ()
+                        elif change == "retired":
+                            read = replace(read, lifecycle="retired")
+                        elif change == "schema":
+                            read = replace(read, parameters_json='{"type":"object","additionalProperties":false}')
+                        specs = [spec for spec in tools.catalog.specs if spec.tool_ref != read.tool_ref]
+                        if change != "unavailable":
+                            specs.append(replace(read))
+                        tools.catalog = FlatToolCatalog(specs)
+
+                journal = ChangingJournal(snapshot())
+                model = Model(lambda _: turn(answer="done"))
+                runtime = engine(journal, model, tools)
+                if change == "unavailable":
+                    with self.assertRaises(ToolCatalogError):
+                        await runtime.run()
+                    self.assertFalse(model.requests)
+                    self.assertEqual(journal.value.model_calls, 1)
+                else:
+                    result = await runtime.run()
+                    request, = model.requests
+                    self.assertEqual("read" in {tool.tool_ref for tool in request.tools}, change == "stable")
+                    self.assertEqual(result.model_calls, 1 if change == "stable" else 2)
+                failures = [json.loads(e.payload_json) for e in journal.events if e.kind == "model_failed"]
+                self.assertEqual(failures, [] if change == "stable" else [
+                    {"dispatched": False, "reason": "model_not_dispatched"}])
+                self.assertFalse(journal.value.jobs[0].model_inflight)
+
+    async def test_dispatch_requires_the_registered_contract_and_current_binding(self) -> None:
+        """目录或绑定可能在保存尝试期间变化。旧处理器和临时替换的处理器都不能执行。"""
+        for change in ("retired", "schema", "identity", "catalog", "removed", "replaced", "duplicate", "stable"):
+            with self.subTest(change=change):
+                tools, other = Tools(safe=False), Tools(safe=False)
+
+                class LiveCatalog(FlatToolCatalog):
+                    def get(self, tool_ref):
+                        spec = super().get(tool_ref)
+                        if tool_ref == "read" and any(e.kind == "tool_started" for e in journal.events):
+                            if change == "retired":
+                                return replace(spec, lifecycle="retired")
+                            if change == "identity":
+                                return replace(spec, tool_ref="different")
+                            if change == "schema":
+                                params = {"type": "object", "properties": {"repo": {"type": "string"}},
+                                          "required": ["repo"]}
+                                return replace(spec, parameters_json=json.dumps(params))
+                        return spec
+
+                class ChangingJournal(Journal):
+                    async def save(self, value, event, *, expected=None):
+                        await super().save(value, event, expected=expected)
+                        if event.kind != "tool_started":
+                            return
+                        if change == "catalog":
+                            tools.catalog = FlatToolCatalog(
+                                replace(spec, lifecycle="retired") if spec.tool_ref == "read" else spec
+                                for spec in tools.catalog.specs)
+                        elif change == "removed":
+                            tools.bindings = ()
+                        elif change == "replaced":
+                            tools.bindings = other.bindings
+                        elif change == "duplicate":
+                            tools.bindings += other.bindings
+                        elif change == "stable":
+                            tools.bindings = tuple(replace(binding) for binding in tools.bindings)
+
+                tools.catalog = LiveCatalog(tools.catalog.specs)
+                journal = ChangingJournal(snapshot())
+                model = Model(lambda r: turn(call("one", "read")) if len(r.messages) == 1 else turn(answer="done"))
+                result = await engine(journal, model, tools).run()
+                self.assertEqual(tools.calls, ["one"] if change == "stable" else [])
+                self.assertEqual(other.calls, [])
+                self.assertEqual(result.tool_calls, 1)
+                self.assertEqual([e.kind for e in journal.events if e.kind.startswith("tool_")],
+                                 ["tool_started", "tool_completed" if change == "stable" else "tool_rejected"])
+                start, end = [read_attempt(e) for e in journal.events if e.call_ref == "one"]
+                self.assertEqual(start.attempt_ref, end.attempt_ref)
+                self.assertEqual(end.rejected, change != "stable")
+
+    async def test_binding_error_after_registration_cannot_create_a_phantom_dispatch(self) -> None:
+        """工具登记后读取绑定失败，可按同一执行身份恢复，无须向外部系统核实。"""
+        class CatalogDenied(Tools):
+            def definitions(self, job):
+                if job.calls and job.calls[0].unresolved:
+                    raise PermissionError("catalog denied")
+                return super().definitions(job)
+
+        journal = Journal(snapshot())
+        model = Model(lambda r: turn(call("one", "read")) if len(r.messages) == 1 else turn(answer="ok"))
+        denied = CatalogDenied(safe=False)
+        with self.assertRaisesRegex(PermissionError, "catalog denied"):
+            await engine(journal, model, denied).run()
+        self.assertFalse(denied.calls)
+        saved = journal.value.jobs[0].calls[0]
+        self.assertEqual((saved.attempts, saved.absent_through), (1, 1))
+        self.assertEqual(journal.events[-1].kind, "tool_not_dispatched")
+        event = journal.events[-1]
+        attempt = read_attempt(event)
+        self.assertEqual((attempt.attempt_ref, attempt.absent_through), (saved.attempt_ref, 1))
+        tools = Tools(safe=False)
+        result = await engine(journal, model, tools).run()
+        self.assertEqual(tools.calls, ["one"])
+        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(result.jobs[0].status, JobStatus.COMPLETED)
+
     async def test_failed_authorization_cannot_override_a_lost_journal_lease(self) -> None:
         """登记未派发也要重新核对租约，写入失败时沿用最后一次确认的尝试。"""
         class LostLease(Journal):
@@ -312,9 +479,11 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(response=response):
                 model = Model(lambda _, reply=response: reply)
-                result = await engine(Journal(loads_snapshot(dumps_snapshot(saved))), model, tools).run()
+                journal = Journal(loads_snapshot(dumps_snapshot(saved)))
+                result = await engine(journal, model, tools).run()
                 request, = model.requests
                 self.assertIsInstance(request, StructuredModelRequest)
+                self.assertEqual(journal.events[0].payload_json, request_payload(request))
                 self.assertEqual(request.tools, ())
                 receipt, = (m for m in request.messages if "stored_message" in m.content_text)
                 self.assertNotIn("read_with", json.loads(receipt.content_text))
@@ -352,6 +521,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         result = await engine(journal, model, tools).run()
         self.assertEqual(result.jobs[0].folded_message_indices, (2,))
         self.assertEqual((tools.calls, result.model_calls, len(model.requests)), (["a"], 2, 2))
+        starts = [event.payload_json for event in journal.events if event.kind == "model_started"]
+        self.assertEqual(starts, [request_payload(request) for request in model.requests])
 
         first = snapshot()
         root = replace(first.jobs[0], messages=(ModelMessage(role=MessageRole.USER, content_text="x" * 5000),))
@@ -359,6 +530,56 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ModelInputTooLarge):
             await engine(journal, model, tools).run()
         self.assertFalse(journal.events)
+
+    async def test_concurrent_model_requests_share_one_log_limit(self) -> None:
+        """第一笔提交未确认时，另一任务已预检完毕。两者按实际登记顺序共用一个名额。"""
+        base = snapshot()
+        child = replace(base.jobs[0], job_ref="child", parent_ref=base.root_ref,
+                        created_by_call_ref="delegate", depth=1)
+        ready = asyncio.Event()
+        prepared = set()
+
+        class ConcurrentModel(Model):
+            def validate_request(self, request):
+                prepared.add(request.trace_id)
+                if len(prepared) == 2:
+                    ready.set()
+
+        class PausingJournal(Journal):
+            async def save(self, value, event, *, expected=None):
+                if not self.events:
+                    await ready.wait()
+                await super().save(value, event, expected=expected)
+
+        journal = PausingJournal(replace(base, jobs=(*base.jobs, child), delegations=1))
+        model = ConcurrentModel(lambda _: turn(answer="完成"))
+        runtime = RuntimeEngine(journal.value, model=model, journal=journal, tools=Tools(),
+                                authorization=Authorization(), log_first_n_model_requests=1)
+        async with asyncio.timeout(5):
+            result = await runtime.run()
+        first, second = (event for event in journal.events if event.kind == "model_started")
+        self.assertEqual({first.job_ref, second.job_ref}, {base.root_ref, child.job_ref})
+        self.assertEqual(result.model_calls, 2)
+        self.assertEqual(json.loads(first.payload_json)["trace_id"], first.job_ref)
+        self.assertEqual(second.payload_json, "{}")
+
+    async def test_correction_consumes_the_next_log_position(self) -> None:
+        """修订仍交给模型，日志上限只影响第二次登记的正文。"""
+        state = snapshot()
+        journal = Journal(replace(state, jobs=(replace(state.jobs[0], response_context_json="{}"),)))
+
+        def respond(request):
+            if len(model.requests) == 1:
+                raise ModelResponseInvalid("invalid")
+            return turn(answer="完成")
+
+        model = Model(respond)
+        result = await RuntimeEngine(journal.value, model=model, journal=journal, tools=Tools(),
+                                     authorization=Authorization(), log_first_n_model_requests=1).run()
+        self.assertIs(result.jobs[0].status, JobStatus.COMPLETED)
+        self.assertEqual((len(model.requests), result.model_calls), (2, 2))
+        starts = [event.payload_json for event in journal.events if event.kind == "model_started"]
+        self.assertEqual(starts, [request_payload(model.requests[0]), "{}"])
 
     async def test_concurrent_run_cannot_claim_the_same_pending_call(self) -> None:
         """登记派发期间的第二个运行者不能取得同一批次。"""
@@ -377,6 +598,36 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(first, RuntimeSnapshot)
         self.assertIsInstance(second, RuntimeError)
         self.assertEqual(str(second), "runtime_already_running")
+
+    async def test_model_registration_checks_quota_before_encoding_and_deadline_after(self) -> None:
+        """额度耗尽时直接保存阻塞状态。有额度但编码期间到期时不能提交登记。"""
+        base = snapshot()
+        encode = engine_module._json
+
+        def expire(value):
+            clock.now = state.deadline_unix
+            return encode(value)
+
+        for used in (0, base.limits.model_calls):
+            with self.subTest(used=used), patch.object(engine_module, "_json", expire):
+                clock = LogicalClock()
+                state = replace(base, model_calls=used, deadline_unix=clock.now + 60)
+                journal, model = Journal(state), Model(lambda _: turn(answer="完成"))
+                runtime = RuntimeEngine(state, model=model, journal=journal, tools=Tools(),
+                                        authorization=Authorization(), clock=clock)
+                if used == base.limits.model_calls:
+                    result = await runtime.run()
+                    self.assertEqual([event.kind for event in journal.events], ["job_blocked"])
+                    self.assertEqual(result.jobs[0].reason, "model_calls_exhausted")
+                    self.assertEqual(result, journal.value)
+                else:
+                    with self.assertRaisesRegex(RuntimeBudgetExhausted, "deadline_exhausted"):
+                        await runtime.run()
+                    self.assertEqual(journal.events, [])
+                    self.assertEqual(runtime.snapshot, state)
+                self.assertEqual(runtime.snapshot.model_calls, used)
+                self.assertFalse(runtime.snapshot.jobs[0].model_inflight)
+                self.assertEqual(model.requests, [])
 
     async def test_deadline_during_save_prevents_dispatch(self) -> None:
         """开始事件已提交时若截止已过，不再调用对应的适配器。"""
@@ -593,7 +844,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             return turn(answer=facts)
 
         tools = LargeTools()
-        result = await engine(journal, Model(produce), tools).run()
+        result = await RuntimeEngine(journal.value, model=Model(produce), tools=tools, journal=journal,
+                                     authorization=Authorization(), log_first_n_model_requests=0).run()
         root = result.job(result.root_ref)
         self.assertIs(root.status, JobStatus.COMPLETED)
         self.assertIsNotNone(root.outcome_json)
@@ -603,6 +855,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tool_calls, 3)
         self.assertEqual(root.messages[2].content_text, root.messages[3].content_text)
         self.assertEqual(root.messages[3].content_text, original)
+        starts = [event.payload_json for event in journal.events if event.kind == "model_started"]
+        self.assertEqual(starts, ["{}"] * result.model_calls)
 
     async def test_batch_saved_before_dispatch_and_completed_result_reused(self) -> None:
         """完成项不重发，续接保留执行身份，未派发项首次取得身份，重试仍消耗原账本。"""
@@ -626,7 +880,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(completed.payload_json)["message"]["tool_calls"][1]["call_ref"], "two")
         self.assertEqual([event.kind for event in journal.events][:2], ["model_started", "model_completed"])
         payload = json.loads(dumps_snapshot(journal.value))
-        records = payload["jobs"][0]["calls"]
+        records = payload["snapshot"]["jobs"][0]["calls"]
         for owner, key, changed in (
             (records[1], "retry_safe", 1),
             (records[1], "attempts", 0),
@@ -859,7 +1113,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_without_dispatch_preserves_the_original_unknown(self) -> None:
         """首次写入已生效，重试未发出时不能用拒绝回执覆盖它，也不能执行同批下一项。"""
-        for mode in ("before", "save", "validation", "lookup", "catalog", "invalid", "budget", "confirmed", "business"):
+        for mode in ("before", "save", "validation", "lookup", "catalog", "binding", "invalid", "budget",
+                     "confirmed", "business"):
             with self.subTest(mode=mode):
                 await self.check_retry_admission(mode)
 
@@ -874,6 +1129,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 await super().save(value, event, expected=expected)
                 if mode == "save" and event.kind == "tool_started" and sent:
                     revoked = True
+                if mode == "binding" and event.kind == "tool_started" and sent:
+                    tools.bindings = ()
 
         class ChangingCatalog(FlatToolCatalog):
             def get(self, tool_ref):
@@ -926,6 +1183,11 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(root.status, JobStatus.COMPLETED)
             if mode == "business":
                 self.assertEqual(model.requests[-1].messages[-2].content_text, "已核实未受理")
+                # 处理器可返回业务拒绝。准入拒绝不能替更早的未决尝试下结论。
+                receipt = next(e for e in journal.events if e.kind == "tool_completed" and e.call_ref == "write")
+                self.assertTrue(read_attempt(receipt).rejected)
+                with self.assertRaisesRegex(ValueError, "invalid_tool_event"):
+                    read_attempt(replace(receipt, kind="tool_rejected"))
             self.assertEqual([item[0] for item in sent], ["write", "write", "next"])
             self.assertEqual(sent[0][1], sent[1][1])
             return
@@ -933,11 +1195,16 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         original, pending = root.calls
         self.assertEqual((original.reference, original.result, pending.attempts), (sent[0][1], None, 0))
-        self.assertEqual(original.attempts, 2 if mode in ("save", "lookup") else 1)
+        self.assertEqual(original.attempts, 2 if mode in ("save", "lookup", "binding") else 1)
         self.assertEqual(sum(e.kind == "tool_started" for e in journal.events), original.attempts)
         self.assertEqual(restored.tool_calls, original.attempts)
         self.assertNotIn("tool_completed", [event.kind for event in journal.events])
         self.assertEqual(journal.events[-1].call_ref, "write")
+        event = journal.events[-1]
+        info = read_attempt(event)
+        self.assertEqual((info.attempt_ref, info.absent_through), (original.attempt_ref, 0))
+        if mode == "binding":
+            tools = Writes()
         self.assertEqual(await engine(journal, model, tools).run(), restored)
 
     async def test_child_cancelled_before_first_step_interrupts_parent(self) -> None:

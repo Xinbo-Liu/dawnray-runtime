@@ -10,10 +10,10 @@ A review bot reports two attempts to post a test summary. The pull request has o
 
 ## Check the two policies
 
-Run this [local simulation](../examples/06_idempotent_retry.py) in a fresh Python 3.12 environment from the root of the extracted [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip).
+Run this [local simulation](../examples/06_idempotent_retry.py) from the repository root in a fresh Python 3.12+ environment.
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2
+python -m pip install .
 python examples/06_idempotent_retry.py
 ```
 

@@ -9,7 +9,10 @@ class ModelPort(Protocol):
     """每次调用返回完整的模型轮次，引擎根据其中的工具请求安排派发。"""
 
     async def generate_turn(self, request: ModelRequest) -> ModelTurn:
-        """发起一次模型请求，重试与工具执行由引擎调度。结构化正文与请求的 Schema 不符时抛出 ModelResponseInvalid。"""
+        """生成一次模型响应。确认未派发时抛出 ModelNotDispatched，已派发但结果未知时抛出 ModelUnavailable。
+
+        结构化正文不符合请求的 Schema 时抛出 ModelResponseInvalid。引擎负责重试和工具派发。
+        """
 
     def validate_request(self, request: ModelRequest) -> None:
         """检查提供方的容量限制，不消耗调用额度。实测超限时可通过 ModelInputTooLarge 返回容量信息。"""

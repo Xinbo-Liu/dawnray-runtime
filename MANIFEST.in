@@ -3,5 +3,6 @@ include CHANGELOG.md CONTRIBUTING.md SECURITY.md RELEASING.md
 include docs/*.md docs/*.svg docs/*.gif
 include examples/*.py
 include scripts/*.py
+include tests/fixtures/*.json
 recursive-include integrations *.py *.md *.toml LICENSE MANIFEST.in
 include community/*.md

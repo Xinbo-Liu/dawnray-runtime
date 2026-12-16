@@ -1,5 +1,8 @@
 """在真实 LangGraph 检查点上核对外部提交、超时、中断与重放。"""
 
+import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -14,6 +17,7 @@ from langgraph.prebuilt.tool_node import ToolInvocationError
 from langgraph.types import Command
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
+from dawnray_runtime.errors import RuntimeExecutionInterrupted
 from langchain_dawnray import DawnrayToolNode, execution_ref
 
 
@@ -102,6 +106,34 @@ class NodeTests(IsolatedAsyncioTestCase):
         await separate.ainvoke(plan("post"), self.config)
         self.assertEqual(len(set(attempts)), 2)
 
+    async def test_thread_keys_still_find_unversioned_records_and_refuse_replay(self):
+        """固定原线程编码的两种根标识。改变哈希会绕开旧回执并造成二次写入。"""
+        writes = []
+
+        @tool
+        def review(action: str) -> str:
+            """外部服务不去重，逐次记录调用。"""
+            writes.append(action)
+            return "posted"
+
+        for key, digest in (
+            (None, "373052d8bb14930f18b57047132fd3e8f0e0abebe2d52f6cfa27ced0fdd209f6"),
+            (lambda request: "post:42", "6abdd2474286e63fac3f00eb064fd44cf54f2fc63e9c90c9d788a7bd636a3733"),
+        ):
+            with self.subTest(digest=digest):
+                self.saver = InMemorySaver()
+                await self.graph(review, key=key).ainvoke(plan("post"), self.config)
+                root = "operation_" + digest
+                with closing(sqlite3.connect(self.journal)) as db, db:
+                    row = db.execute("SELECT snapshot FROM dawnray_snapshots WHERE root_ref=?", (root,)).fetchone()
+                    self.assertIsNotNone(row)
+                    old = json.dumps(json.loads(row[0])["snapshot"])
+                    db.execute("UPDATE dawnray_snapshots SET snapshot=? WHERE root_ref=?", (old, root))
+                self.saver = InMemorySaver()
+                with self.assertRaisesRegex(RuntimeExecutionInterrupted, "journal_snapshot_unsupported"):
+                    await self.graph(review, key=key).ainvoke(plan("post"), self.config)
+        self.assertEqual(writes, ["post", "post"])
+
     async def test_conflicting_receipt_stops_notification_until_corrected(self):
         """外部回执即便带正确编号，也不能用另一工具的结果解锁下一项。"""
         actions = []
@@ -136,9 +168,17 @@ class NodeTests(IsolatedAsyncioTestCase):
             """缺少检查点时禁止派发。"""
             self.fail("unexpected dispatch")
 
+        async def authorize(request):
+            self.fail("unexpected authorization")
+
         self.saver = None
-        with self.assertRaisesRegex(ValueError, "checkpointer"):
-            await self.graph(review).ainvoke(plan("post"), self.config)
+        business = dict(identity_mode="business", scope="tenant", key=lambda request: "post", authorize=authorize)
+        for options in ({}, business):
+            with self.assertRaisesRegex(ValueError, "checkpointer"):
+                await self.graph(review, **options).ainvoke(plan("post"), self.config)
+        self.saver = InMemorySaver()
+        with self.assertRaisesRegex(ValueError, "thread_id"):
+            await self.graph(review, **business).ainvoke(plan("post"), {"configurable": {"thread_id": "  "}})
         self.assertFalse(self.journal.exists())
 
     async def test_invalid_model_arguments_do_not_create_an_unknown_write(self):

@@ -1,15 +1,15 @@
 # Dawnray releases
 
-[Beta 2](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2) is the first Dawnray version on PyPI. The [runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) and [adapter](https://pypi.org/project/langchain-dawnray/0.1.0b2/) each provide a wheel and a source distribution. GitHub also hosts the complete source ZIP and a checksum file for each package.
+The [runtime](https://pypi.org/project/dawnray-runtime/) and [adapter](https://pypi.org/project/langchain-dawnray/) each ship as a wheel and a source distribution. A [GitHub release](https://github.com/Xinbo-Liu/dawnray-runtime/releases) also includes the complete source ZIP and a checksum file for each package.
 
-Development and Alpha testing stay private. The public repository has its own Git history. Release tags identify the exact source used to build a version. Documentation on `main` can be updated between releases. The descriptions on PyPI come from the uploaded distributions and stay with that release.
+Use the release tag to identify the source and guides for a published version. Documentation on `main` can change between releases. PyPI displays the descriptions packaged with each distribution.
 
 ## Prepare a version
 
 1. Set the same `project.version` in the [runtime](pyproject.toml) and [adapter](integrations/langchain/pyproject.toml). Pin the adapter's `dawnray-runtime` dependency to that exact version.
-2. Set the runtime's development status classifier. Keep the stage next to the license in both READMEs and both package descriptions. The runtime uses [PYPI.md](PYPI.md) and the adapter uses [its README](integrations/langchain/README.md).
-3. Put the version and stage first in the [changelog](CHANGELOG.md), using a heading such as `## 0.1.0b2 · Beta`. The first entry supplies the GitHub release notes. Include upgrade guidance and contributor credits there.
-4. Audit the English and Chinese guides, example commands and listing checklist. Verify each public package pin, wheel filename and versioned URL against its distribution. Keep historical instructions with the release they describe. Document a PyPI release once its files are available on the index.
+2. Set the runtime's development status classifier to the stage determined by the version pattern below.
+3. Start the [changelog](CHANGELOG.md) with `## VERSION · STAGE`, substituting the exact package version and stage. The workflow uses the first section as the GitHub release notes. Include upgrade guidance and contributor credits.
+4. Check the installation commands in both READMEs, the integration guides, the [runtime description](PYPI.md), the [adapter description](integrations/langchain/README.md) and the listing checklist. Verify any published package references against the index and use the corresponding release files for installation tests.
 
 | Stage  | Version pattern | Development status      | GitHub channel    |
 |--------|-----------------|-------------------------|-------------------|
@@ -19,9 +19,11 @@ Development and Alpha testing stay private. The public repository has its own Gi
 
 Review the integration guides, examples, supported Python versions and [security policy](SECURITY.md) alongside any change in behavior. Finish outstanding tasks on the runtime version that saved their snapshots.
 
+For a format change, verify the fixed snapshot fixtures in the source distribution and exercise failed reads against an existing journal. Check both thread-local and business handoffs with the matching wheels. Keep the previous runtime, adapter and corresponding journals available for unfinished operations. A package rollback cannot reverse an external write.
+
 ## Build locally
 
-Start in a clean Git checkout with Python 3.12 or later and an empty `dist/` directory. Run `python -I scripts/build_release.py --check-only` to check the committed version and documentation without producing any files. Installing the build tools can use the network.
+Start in a clean Git checkout with Python 3.12 or later and an empty `dist/` directory. Run `python -I scripts/build_release.py --check-only` to check the versions, adapter dependency, classifier and first changelog heading in `HEAD` without creating release files. Installing build tools can use the network.
 
 ```sh
 python -m pip install build mypy twine
@@ -53,7 +55,7 @@ Use `python -m twine check --strict` with the wheel and source distribution path
 
 ## Prepare the public repository
 
-Maintain `dawnray-runtime` under the maintainer’s personal GitHub account. Keep the development repository private. Use an independent Git history for public releases.
+Maintain `dawnray-runtime` under the maintainer's personal GitHub account. Keep the candidate repository private and the public release history independent.
 
 Set the public repository's `PUBLIC_REPOSITORY` Actions variable to its full `OWNER/dawnray-runtime` name. Enable private vulnerability reporting. Protect `main` and release tags matching `v*`. Configure reviewers and restrict deployments to release tags in the `github-release` environment.
 
@@ -61,7 +63,7 @@ Set the public repository's `PUBLIC_REPOSITORY` Actions variable to its full `OW
 
 1. Freeze the candidate commit. Check the version, source ZIP, license, attribution, public commit identity, documentation and test data. Inspect the full tree for private information. Verify the same pair of wheels on Linux, Windows and macOS.
 2. Export the reviewed source ZIP. For the first release, commit its contents as a new root. For later releases, start from public `main`, reconcile contributions and review the complete diff, including removed files. Each version has one reviewed source commit. Keep subsequent documentation corrections separate from that commit. Keep the mapping between the private candidate and public commit in the private repository.
-3. Compare the proposed public Git tree with the approved tree before pushing. Resolve any differences in development and repeat verification. After the public build passes, tag the approved public commit `v<VERSION>`. Pushing a tag runs verification only.
+3. Compare the proposed public Git tree with the approved tree before pushing. Resolve differences in the candidate and repeat verification. After the public build passes, tag the approved public commit `v<VERSION>`. Pushing a tag runs verification only.
 4. Run **Verify runtime** manually on the protected tag. Leave `publish_tag` blank for verification only. Repeat the exact tag in `publish_tag` to request a GitHub release. Leave both upload options off for GitHub alone. For both PyPI packages, enable `publish_pypi` and `publish_langchain` in this same run.
 5. The manual run builds both packages once. Each platform first checks the runtime offline and then installs the adapter with framework dependencies. Review both artifacts, links, checksums and release notes before approving `github-release`. GitHub receives the four core files plus the adapter wheel, source distribution and `LANGCHAIN-SHA256SUMS.txt`. A Beta is marked as a prerelease and leaves the latest stable release in place.
 
@@ -75,10 +77,6 @@ Both projects use [Trusted Publishing](https://docs.pypi.org/trusted-publishers/
 
 If an upload fails, inspect which files reached PyPI before retrying the failed job. PyPI [does not allow filenames to be reused](https://docs.pypi.org/publishing/troubleshooting/). The standard workflow creates a new GitHub release before any upload. For an existing release, preserve the original tag and verified artifacts.
 
-### Beta 2 publication record
-
-The [GitHub release build](https://github.com/Xinbo-Liu/dawnray-runtime/actions/runs/49132260858) produced all seven assets. A [separate PyPI run](https://github.com/Xinbo-Liu/dawnray-runtime/actions/runs/49137962419) published the four Python distributions from those assets. The `pypi/v0.1.0b2` tag identifies that workflow. The source tag is `v0.1.0b2`.
-
 ## Verify the adapter locally
 
 The [adapter](integrations/langchain/README.md) has the same version as the runtime and declares an exact dependency on it. The release check validates both declarations against the committed source. To reproduce CI, use these commands in place of the core-only build and verification above. Start with empty output directories.
@@ -89,7 +87,7 @@ python -m twine check --strict dist/*.whl dist/*.tar.gz ../adapter-dist/*.whl ..
 python -I scripts/verify_release.py --adapter-dir ../adapter-dist
 ```
 
-On shells without glob expansion, pass the four distribution paths to Twine explicitly. All pull requests, including stacked changes, run the checks. The verifier compares both packages to the same source archive, checks the adapter digests and metadata, installs the matching wheels and runs the framework tests and cross-process recovery. Framework dependencies require index access or a configured wheel cache. The core verification runs first in a clean environment.
+On shells without glob expansion, pass the four distribution paths to Twine explicitly. The verifier runs the core checks first in a clean environment. It verifies the adapter's digests, sources and metadata against the same source ZIP, installs the matching wheels and runs the framework tests, guide examples and both cross-process recovery scenarios. Framework dependencies require index access or a configured wheel cache.
 
 ## LangChain directory
 

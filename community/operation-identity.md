@@ -6,10 +6,10 @@ Keep both call IDs for matching requests to replies. Separately, let the applica
 
 The [OpenAI Agents SDK example](../integrations/openai/demo.py) runs two local model responses through the SDK runner. Each response requests the same tool with a distinct call ID. The host binds both requests to `pr-42/tests/revision-1` in the same scope. The handler reads the CI result once.
 
-Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the demo. Run the commands from its root in a fresh Python 3.12 environment. The default command uses no credentials.
+Run the demo from the repository root in a fresh Python 3.12 environment. The default command uses no credentials.
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2 "openai-agents~=0.27.0" "pydantic>=2.12,<3"
+python -m pip install . "openai-agents~=0.27.0" "pydantic>=2.12,<3"
 python integrations/openai/demo.py
 ```
 

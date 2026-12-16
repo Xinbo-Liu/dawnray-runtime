@@ -4,10 +4,10 @@ One notification went out in every run of this experiment. Counting notification
 
 In [the Python experiment](../examples/07_lost_reply.py), a worker inserts a pull request summary into a simulated service. As soon as the database transaction commits, the worker calls `os._exit(42)`. Control never returns to the code waiting for a comment ID.
 
-Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the script. Run the commands from its root in a fresh Python 3.12 environment. No API key is needed.
+Run the script from the repository root in a fresh Python 3.12+ environment. No API key is needed.
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2
+python -m pip install .
 python examples/07_lost_reply.py
 ```
 
@@ -27,7 +27,7 @@ The experiment covers a specific crash point. The notification itself would need
 
 ## 评论提交后，直接终止进程
 
-在[Beta 2 源码](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip)解压后的项目根目录执行上面的命令。首个进程提交评论后立即退出，父进程确认服务中有一条评论、零条通知，再启动接手进程。三个实验都使用允许重复写入的本地模拟服务。
+从仓库根目录执行上面的命令。首个进程提交评论后立即退出，父进程确认服务中有一条评论、零条通知，再启动接手进程。三个实验都使用允许重复写入的本地模拟服务。
 
 直接重发留下两条评论，通知指向第二条。手工保存标识再回查，以及使用 Dawnray 日志再回查，都只留下一条评论。两种方法都要求标识唯一匹配且正文一致。
 

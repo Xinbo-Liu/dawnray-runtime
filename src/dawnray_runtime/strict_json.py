@@ -4,23 +4,32 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from typing import NoReturn
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
-
-_CANONICAL_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 class StrictJsonError(ValueError):
     """表示 JSON 输入违反严格解析或来源读取合同。消息不包含原始输入。"""
 
 
-def dumps_canonical_json(value: object) -> str:
-    """稳定编码通用 JSON，保留有限浮点原类型与数值，拒绝非有限数和非法 Unicode。"""
-    text = _CANONICAL_ENCODER.encode(value)
-    if not text.isascii():
-        text.encode("utf-8")
-    return text
+def canonical_json_encoder(*, default: Callable[[object], object] | None = None) -> Callable[[object], str]:
+    """为每种对象转换规则创建可复用的编码器，共用排序、数值和 UTF-8 约束。"""
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                               default=default)
+
+    def encode(value: object) -> str:
+        """按固定顺序编码，保留有限浮点数的类型，拒绝非有限数和非法 Unicode。"""
+        text = encoder.encode(value)
+        if not text.isascii():
+            text.encode("utf-8")
+        return text
+
+    return encode
+
+
+dumps_canonical_json = canonical_json_encoder()
 
 
 def loads_strict_json(text: object) -> object:

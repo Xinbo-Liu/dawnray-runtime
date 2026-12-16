@@ -10,10 +10,10 @@ Before dispatch, persist a key for the intended action. Check what the provider 
 
 ## Try the same failure with a comment
 
-Extract the [Beta 2 source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip) for the tests. Run the commands from its root in a fresh Python 3.12 environment.
+Run the graph tests from the repository root in a fresh Python 3.12+ environment. The local service simulates an uncertain write.
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install . ./integrations/langchain
 python -m unittest discover -s integrations/langchain/tests -p test_node.py -v
 ```
 

@@ -1,0 +1,97 @@
+{
+  "format_version": 1,
+  "snapshot": {
+    "deadline_unix": 2000000000.0,
+    "delegations": 0,
+    "host_operation": true,
+    "jobs": [
+      {
+        "calls": [
+          {
+            "absent_through": 0,
+            "attempts": 1,
+            "call": {
+              "arguments_json": "{\"pr\":42}",
+              "call_ref": "completed",
+              "tool_ref": "comment"
+            },
+            "execution_ref": "call_71f68ed4b25247fb83896b33004d5b6b",
+            "operation_id": "execute",
+            "result": {
+              "content_text": "posted",
+              "outcome": "completed",
+              "outcome_json": "{}",
+              "reason": null,
+              "record_json": "{}",
+              "rejected": false,
+              "response_context_json": null
+            },
+            "retry_safe": false
+          }
+        ],
+        "correcting_response": false,
+        "created_by_call_ref": null,
+        "depth": 0,
+        "folded_message_indices": [],
+        "goal": "comment",
+        "incomplete_output": false,
+        "initial_message_count": 1,
+        "job_ref": "operation_1d714bff17e481a0f1b0e0fd0ff7c2fc2382d4edae19adb4ecb3a928a284a7e6",
+        "messages": [
+          {
+            "content_text": "comment",
+            "continuation_state": null,
+            "role": "user",
+            "tool_call_ref": null,
+            "tool_calls": [],
+            "tool_ref": null
+          },
+          {
+            "content_text": "",
+            "continuation_state": null,
+            "role": "assistant",
+            "tool_call_ref": null,
+            "tool_calls": [
+              {
+                "arguments_json": "{\"pr\":42}",
+                "call_ref": "completed",
+                "tool_ref": "comment"
+              }
+            ],
+            "tool_ref": null
+          },
+          {
+            "content_text": "posted",
+            "continuation_state": null,
+            "role": "tool",
+            "tool_call_ref": "completed",
+            "tool_calls": [],
+            "tool_ref": "comment"
+          }
+        ],
+        "model_inflight": false,
+        "omitted_message_indices": [],
+        "outcome_json": "{}",
+        "parent_ref": null,
+        "reason": null,
+        "required_message_indices": [
+          0
+        ],
+        "response_context_json": null,
+        "role": "coordinator",
+        "status": "completed"
+      }
+    ],
+    "limits": {
+      "active_children": 2,
+      "delegation_depth": 2,
+      "delegations": 4,
+      "input_bytes": 262144,
+      "model_calls": 96,
+      "tool_calls": 192
+    },
+    "model_calls": 0,
+    "root_ref": "operation_1d714bff17e481a0f1b0e0fd0ff7c2fc2382d4edae19adb4ecb3a928a284a7e6",
+    "tool_calls": 1
+  }
+}

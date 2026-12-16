@@ -1,0 +1,85 @@
+{
+  "format_version": 1,
+  "snapshot": {
+    "deadline_unix": 2000000000.0,
+    "delegations": 1,
+    "host_operation": false,
+    "jobs": [
+      {
+        "calls": [],
+        "correcting_response": false,
+        "created_by_call_ref": null,
+        "depth": 0,
+        "folded_message_indices": [],
+        "goal": "Review",
+        "incomplete_output": false,
+        "initial_message_count": 1,
+        "job_ref": "root",
+        "messages": [
+          {
+            "content_text": "Review",
+            "continuation_state": null,
+            "role": "user",
+            "tool_call_ref": null,
+            "tool_calls": [],
+            "tool_ref": null
+          }
+        ],
+        "model_inflight": false,
+        "omitted_message_indices": [],
+        "outcome_json": null,
+        "parent_ref": null,
+        "reason": null,
+        "required_message_indices": [
+          0
+        ],
+        "response_context_json": null,
+        "role": "coordinator",
+        "status": "running"
+      },
+      {
+        "calls": [],
+        "correcting_response": false,
+        "created_by_call_ref": "delegate-1",
+        "depth": 1,
+        "folded_message_indices": [],
+        "goal": "Review",
+        "incomplete_output": false,
+        "initial_message_count": 1,
+        "job_ref": "child",
+        "messages": [
+          {
+            "content_text": "Review",
+            "continuation_state": null,
+            "role": "user",
+            "tool_call_ref": null,
+            "tool_calls": [],
+            "tool_ref": null
+          }
+        ],
+        "model_inflight": false,
+        "omitted_message_indices": [],
+        "outcome_json": null,
+        "parent_ref": "root",
+        "reason": null,
+        "required_message_indices": [
+          0
+        ],
+        "response_context_json": null,
+        "role": "reviewer",
+        "status": "running"
+      }
+    ],
+    "limits": {
+      "active_children": 2,
+      "delegation_depth": 2,
+      "delegations": 4,
+      "input_bytes": 262144,
+      "model_calls": 96,
+      "tool_calls": 192
+    },
+    "model_calls": 2,
+    "root_ref": "root",
+    "tool_calls": 0
+  }
+}

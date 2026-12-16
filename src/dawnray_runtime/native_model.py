@@ -199,7 +199,7 @@ class HostToolObservation:
 
 
 def native_request_fields(fields: list[tuple[str, object]]) -> dict[str, object]:
-    """供 asdict 编码请求及其外层回执。无宿主观测时沿用原始记录形状和摘要。"""
+    """核算请求容量和记录完整请求时，省略未提供的宿主观测字段。"""
     return {name: value for name, value in fields if name != "host_observation" or value is not None}
 
 

@@ -2,19 +2,19 @@
 
 Recover interrupted tool calls in LangGraph and LangChain. Use `DawnrayToolNode` when a later call needs an earlier result, such as the ID of a posted comment. Use `RecoveryMiddleware` with `create_agent` when calls can run independently. Both use your existing graph checkpointer and a Dawnray journal.
 
-Python 3.12+ · MIT · Beta
+Python 3.12+ · MIT
 
 ## Installation
 
-Install [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/) from PyPI in a fresh virtual environment.
+From the repository root, install both packages in a fresh environment.
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install . ./integrations/langchain
 ```
 
-Pip installs [dawnray-runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/) at the same version, LangChain `>=1.6,<2` and LangGraph `>=1.3,<2`. Import the node from `langchain_dawnray` and the middleware from `langchain_dawnray.middleware`.
+For a published release, replace `VERSION` with the version on the [adapter package page](https://pypi.org/project/langchain-dawnray/) and run `python -m pip install "langchain-dawnray==VERSION"`. Pip installs the same version of [dawnray-runtime](https://pypi.org/project/dawnray-runtime/) and the required LangChain and LangGraph dependencies.
 
-[Current middleware guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/integrations/langchain/middleware.md) · [Cross-process example](https://github.com/Xinbo-Liu/dawnray-runtime/blob/v0.1.0b2/integrations/langchain/examples/disk_recovery.py) · [Source and checksums](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2)
+Import the node from `langchain_dawnray` and the middleware from `langchain_dawnray.middleware`. The adapter source distribution includes [the middleware guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/integrations/langchain/middleware.md) and [the cross-process example](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/integrations/langchain/examples/README.md).
 
 ## Add the node
 
@@ -53,44 +53,124 @@ async def review():
         ])
         config = {"configurable": {"thread_id": "review-42"}}
         result = await app.ainvoke({"messages": [message]}, config, durability="sync")
+        assert result["messages"][-1].content == "tests passed"
         print(result["messages"][-1].content)
 
 
 asyncio.run(review())
 ```
 
-This prints `tests passed`. In an existing graph, replace just the tools node. Use `ainvoke` or `astream` with a checkpointer and a unique, stable thread ID. For process recovery, keep both a durable graph checkpointer and a persistent journal file. The temporary directory and in-memory checkpointer above last only for this example. Commit the model message before dispatch with synchronous graph durability.
+This prints `tests passed`. The temporary journal and in-memory checkpointer last only for this example. For process recovery, replace the tools node in your graph and persist **both** the checkpointer and the journal. Use `ainvoke` or `astream` with a stable, nonempty `configurable.thread_id` and `durability="sync"` so the graph saves its plan before dispatch.
 
 ## Recover a write
 
-The first tool exception reaches the caller. After the original worker stops, resume the failed node with `await app.ainvoke(None, config, durability="sync")`. The node reuses saved results. A missing result blocks by default. To verify it, pass an async `reconcile(request, identity)` callback to the node.
+The first tool exception reaches the caller. Once the original worker stops, resume the failed node on its thread with `await app.ainvoke(None, config, durability="sync")`. The node reuses confirmed results. An uncertain write blocks by default. Supply an async `reconcile(request, identity)` to query the service using the original execution reference.
 
 - Return the original text or a successful JSON-compatible `ToolMessage` for the current call when the provider confirms the write. Match the call ID and the tool name. A missing name is filled from the plan. A conflicting name keeps the operation unresolved.
 - Return `None` when uncertain. The graph raises an interrupt with the execution reference and leaves subsequent calls pending. When new evidence is available, send `Command(resume=True)` on the same thread. Only the trusted callback can resolve the outcome. Resume values are never accepted as receipts.
 - Return `dawnray_runtime.execution.NotApplied()` only if the provider confirms all prior attempts had no effect and cannot complete later. This permits one new attempt, subject to authorization and the original budget.
 
-Set `recovery` to a tool-name mapping or a function of `ToolCallRequest`. Choose `safe_retry` only for repeatable operations. Inside a tool, pass `langchain_dawnray.execution_ref()` to providers supporting idempotency keys. Always enforce permissions on the resource. Use an async `authorize(request)` callback that raises on denial to check current access even when reusing results.
+Set `recovery` to a tool-name mapping or a function of `ToolCallRequest`. Choose `safe_retry` only for repeatable operations. Inside a tool, pass `langchain_dawnray.execution_ref()` to providers supporting idempotency keys.
+
+## Operation identity
+
+- **Thread-local, the default.** With `identity_mode="thread"`, the scope includes the thread ID. Without a key, the persisted assistant message ID and tool call ID identify the action. A stable `key(request)` lets a new plan reuse the result within that thread.
+- **Cross-thread handoff.** Set `identity_mode="business"`. Supply a trusted, nonempty scope distinct from the default `"langchain"`, a stable key and an async authorization callback. Include the tenant and all target selectors, including injected resources, in the scope or key.
+
+Pass the following options to either constructor with the same persistent journal. This example protects one action. The application supplies the tenant, repository, operation ID and permission check. JSON encoding keeps the scope components distinct.
+
+```python
+import json
+
+
+def business_options(tenant, repo, operation_id, check_access):
+    return dict(
+        identity_mode="business",
+        scope=json.dumps(["reviews", tenant, repo]),
+        key=lambda request: operation_id,
+        authorize=check_access,
+    )
+```
+
+For a multi-action plan, give each action its own key. A different tool or different visible arguments for the same identity cause a conflict. Intentional repeats need new keys.
+
+Stop the previous worker before another thread submits the same intent in its own checkpointed plan. The new thread receives the original receipt and artifacts with its **current** call ID. An uncertain write still needs a trusted lookup. Resume an interrupted graph on its original thread. Switching identity modes or journals can bypass earlier records.
 
 ## Configuration
 
-Both the node and middleware accept `configuration=RuntimeConfiguration(timeout_seconds=3600)` from `dawnray_runtime` and `delivery_timeout_seconds` for the final authorization check. Choose a deadline that includes the expected time for human review. Resuming a pending operation keeps its original deadline. After expiry, check with the provider separately. Reading an already saved receipt only requires a new, time-limited authorization check.
+### Authorization and deadlines
 
-The adapter requires a checkpointer and a nonempty thread ID. Pass only model-visible arguments in the plan. Before each attempt, the node and middleware run the original Pydantic model with the current call ID, graph state, store or runtime where declared. A retry with the same key uses the latest injected values. Reading or verifying an earlier result skips this input check. Keep validators free of side effects because the framework also runs them when it calls the tool.
+Enforce permissions at the service. An async `authorize(request)` checks current access to the target and the full receipt, including artifacts. Return `None` on success and raise on denial. Other return values, including booleans, raise `PermissionError`. This callback is optional in thread mode and required in business mode.
 
-- The default identity uses the thread ID, persisted assistant message ID and tool call ID. For a replan, supply `key(request)` returning a stable business operation ID within the thread. Use separate journals or supply a distinct `scope` for each application and tenant. A scope can be a string or a function of the trusted request context. Isolate the graph checkpointer itself by tenant as well. Keep the same key strategy across deployments. Never reuse a key for a different operation.
-- Use a single active owner per operation. Restrict access to the journal, which stores private arguments, replies and artifacts. A provider may complete a request even after an interrupt.
-- Use a mapping state ending in a persisted `AIMessage` in `messages`. The adapter supports registered tools returning a single successful JSON-compatible `ToolMessage`, including plain functions converted by LangGraph. Route tools that return graph commands, signal errors as results or raise their own interrupts through a separate node. Keep retries outside protected tools.
+Set the operation deadline through `configuration` with `RuntimeConfiguration` from `dawnray_runtime`. Allow time for human review. Recovery keeps the original deadline. Previously completed receipts remain available to authorized readers after expiry.
 
-## Working from a checkout
+When supplied, `authorize` runs before journal lookup and again before delivery, including after a provider lookup. Each check gets `delivery_timeout_seconds`, which defaults to the configured operation timeout. The two timeout reasons are `authorization_timeout` and `delivery_timeout` respectively. Delivery of a newly obtained receipt also uses the remaining operation time.
 
-To build both packages from the [repository](https://github.com/Xinbo-Liu/dawnray-runtime) root, run `python -m pip install . ./integrations/langchain`. The adapter source distribution includes `middleware.md` and `examples/disk_recovery.py`. The cross-process example also needs `langgraph-checkpoint-sqlite>=3.2,<4`.
+### Inspect an expired write
+
+Stop the original worker and wait for pending commits. Retrieve the failed plan's `StateSnapshot` from trusted storage. Use the original identity mode, thread, scope and key policy. The example uses business identity. The async `authorize` callback is required in **every** mode for inspection. It receives the checkpoint, as do any `scope` and `key` functions. Keep those functions free of side effects. Deny access if the original tenant or injected resource cannot be verified.
+
+```python
+from langchain_dawnray.inspection import inspect_expired_tool
+
+
+async def inspect_comment(path, checkpoint, call_id, authorize_read, lookup, scope, key):
+    return await inspect_expired_tool(
+        path, checkpoint=checkpoint, tool_call_id=call_id, identity_mode="business",
+        scope=scope, key=key, authorize=authorize_read, lookup=lookup, timeout_seconds=10,
+    )
+```
+
+The read-only `lookup` receives the execution reference. Return a nonempty external ID for a unique matching record, `None` for uncertainty or `NotApplied()` only if all attempts are guaranteed to have no effect, even later. The observation never resumes the graph, delivers a message or artifact, or changes a checkpoint.
+
+Authorization, journal reads and lookup share one `timeout_seconds` window. A shorter enclosing budget takes precedence. Exhausting this window raises `inspection_timeout`. A changed plan, checkpoint or business identity invalidates the check. A changed journal revision raises `inspection_stale`.
+
+### Plans and inputs
+
+- Use a mapping state whose `messages` end in a saved `AIMessage`. Give each call a unique, nonempty ID. Include only model-visible arguments. Register tools that return one successful JSON-compatible `ToolMessage`, including plain functions wrapped by LangGraph. Route graph commands, errors returned as results and tool-specific interrupts through separate nodes.
+- Each call gets its own copy of the current tool plan. Older messages and host resources remain shared. Treat them as read-only. Keep `scope`, `key` and `recovery` callbacks deterministic and free of side effects. Scope and key callbacks can run repeatedly.
+- Authorization and framework injection must use the same state. The adapter rechecks the target, tool, call ID, thread, checkpointer, store and runtime context after authorization. A changed binding raises `operation_identity_changed`. Changing argument values raises `operation_arguments_changed`. JSON distinguishes `true`, `1` and `1.0`. If the handler already started, verify any uncertain write.
+- For tools with a Pydantic input model, each attempt validates current inputs, including the call ID, graph state, store or runtime where declared. Reading or verifying a saved result skips this input check. Keep validators free of side effects because the framework validates again at execution.
+
+Isolate the journal and checkpointer by application and tenant. Restrict access to stored arguments, results and artifacts. Allow only one active worker per operation. Keep retries outside protected tools. Finish existing operations with their original packages and identity settings. Unversioned snapshots cannot be resumed as v1.
 
 ## 中文说明
 
-在 Python 3.12 或更高版本的虚拟环境中运行 `python -m pip install langchain-dawnray==0.1.0b2`。pip 会自动安装同版核心包、LangChain 和 LangGraph。工具调用有先后依赖时使用 `DawnrayToolNode`，相互独立的调用可以通过 `RecoveryMiddleware` 并行处理。
+在 Python 3.12 或更高版本的虚拟环境中，从仓库根目录执行 `python -m pip install . ./integrations/langchain`。有先后依赖的调用使用 `DawnrayToolNode`，相互独立的调用可以用 `RecoveryMiddleware` 并行处理。
 
-计划只携带模型可见的参数。每次准备执行工具时，节点和中间件都会用工具原有的 Pydantic 模型校验参数。即使沿用同一业务键，调用编号、图状态、存储或运行上下文也取自本次请求。读取或核实已有结果时跳过这一步。框架实际调用工具时还会校验一次，因此校验器应避免产生副作用。
+### 恢复与交接
 
-节点和中间件都接受 `configuration=RuntimeConfiguration(timeout_seconds=3600)` 及交付核权时限 `delivery_timeout_seconds`。首次设置操作期限时请预留人工核实时间，恢复沿用原期限。回查返回的消息必须匹配当前调用编号，工具名缺失时从计划补齐，名称冲突时暂停后续执行。
+图检查点保存计划，Dawnray 日志保存各项操作。跨进程恢复需要同时持久化两者，并按应用和租户隔离。调用 `ainvoke` 或 `astream` 时提供稳定的 `configurable.thread_id`，设置 `durability="sync"`，让图在派发前保存计划。上例的临时目录和内存检查点只用于演示。
 
-将原图的工具节点替换为 `DawnrayToolNode`，使用异步接口和持久化检查点。图负责保存模型计划，Dawnray 单独记录每项操作。任务中断后，先确认原工作进程已停止，再沿用同一线程和日志恢复。首次异常向调用方传播，恢复时遇到未确认的写入会暂停后续调用。由 `reconcile` 查询外部服务，确认成功后补录原结果，证据不足时返回 `None`。只有服务明确保证此前所有尝试均未生效且不会迟到生效时，才返回 `NotApplied()`。人工恢复信号只触发核实，不能充当成功回执。
+- **线程内恢复。** 默认的 `identity_mode="thread"` 按线程、助手消息编号和调用编号定位操作。提供 `key(request)` 后，同一线程内重新规划也能复用回执。换线程会产生独立的操作。
+- **跨线程交接。** 按上方 `business_options` 示例设置 `identity_mode="business"`。必须提供非空且区别于默认值 `"langchain"` 的可信作用域、稳定业务键和异步授权回调。作用域或键应包含租户和实际目标资源，包括由图状态注入的资源。每个动作分配独立的键。用同一身份更换工具或可见参数会被拒绝。
+
+同一操作只允许一个活动执行者。等原执行者停止后，新线程可以提交独立计划，使用当前调用编号接收原回执和附件。恢复原图的中断仍须回到原线程。未完成的操作应沿用原日志、身份配置和配套软件包。无版本快照不能按 v1 恢复。
+
+### 核实写入
+
+首次工具异常会传给调用方。原执行者停止后，用 `await app.ainvoke(None, config, durability="sync")` 恢复失败的节点。节点复用已确认的结果，遇到未确认的写入会暂停后续调用。通过异步 `reconcile(request, identity)` 按原执行标识查询服务。
+
+- 已确认成功时，返回原始文本或成功的 `ToolMessage`。消息须匹配当前调用编号，缺少工具名时按计划补齐，名称冲突会被拒绝。
+- 证据不足时返回 `None`。有新证据后，用 `Command(resume=True)` 触发回查。恢复信号本身不能充当回执。
+- 只有服务确认此前所有尝试均未生效且不会迟到生效时，才返回 `NotApplied()`，允许在剩余额度内重新尝试一次。
+
+`recovery` 可按工具名称配置，也可用函数按调用选择策略。仅对可安全重复的操作使用 `safe_retry`。服务支持幂等键时，可在工具内传入 `langchain_dawnray.execution_ref()` 的返回值。
+
+### 权限、期限与参数
+
+`authorize(request)` 检查当前主体对目标、完整回执和附件的访问权限。线程模式下可选，业务模式下必填。通过时只返回 `None`，拒绝时抛出异常。返回布尔值或其他值会触发 `PermissionError`。业务服务也须检查权限。
+
+通过 `configuration` 传入 `RuntimeConfiguration`，为人工核实预留时间。恢复沿用原操作期限。读取前和交付前的权限检查分别使用 `delivery_timeout_seconds`，默认采用配置的操作时限，超时分别报告 `authorization_timeout` 和 `delivery_timeout`。本次取得的结果交付还受原操作期限约束。过期后，原先已完成的回执仍可授权读取。
+
+每次调用独立复制本轮工具计划。授权与框架注入必须使用相同的状态。`scope`、`key` 和 `recovery` 回调应保持结果稳定且无副作用，历史消息和宿主资源仍然共享。授权或回查期间改变目标绑定会触发 `operation_identity_changed`，改写参数值会触发 `operation_arguments_changed`。JSON 比较会区分 `true`、`1` 和 `1.0`。
+
+计划只携带模型可见的参数。工具声明了 Pydantic 输入模型时，每次尝试都使用当前请求的调用编号、图状态、存储或运行上下文进行校验。读取或核实已有回执会跳过这一步。框架执行工具时还会校验一次，因此校验器应避免副作用。
+
+### 核实过期写入
+
+先停止执行者并等待后台提交结束。从可信存储取出原失败计划的 `StateSnapshot`，按上方 `inspect_comment` 示例调用 `langchain_dawnray.inspection.inspect_expired_tool`。示例使用业务模式，实际查询须沿用原身份模式、线程、作用域和键策略。**所有模式都必须提供异步读取授权**。授权、作用域和键回调都接收检查点。作用域和键回调须无副作用。无法核对原租户或注入资源时，必须拒绝访问。
+
+只读 `lookup` 按原执行标识查询。唯一匹配时返回非空外部编号，证据不足时返回 `None`，只有在全部尝试都未生效且以后也不会生效时才能返回 `NotApplied()`。任何结论都不会恢复图、交付工具消息或附件，也不会改变检查点。
+
+授权、读库和外查共用 `timeout_seconds`，上层预算更短时沿用上层截止，超时报 `inspection_timeout`。计划、检查点或业务身份变化时停止查询。前后日志版本或内容不一致时报告 `inspection_stale`。

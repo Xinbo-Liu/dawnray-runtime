@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Recover interrupted tool calls in Python agents</strong><br>
-  Python 3.12+ · Standard-library core · <a href="LICENSE">MIT</a> · <a href="https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2">0.1.0b2</a> · Beta
+  Python 3.12+ · Standard-library core · <a href="LICENSE">MIT</a>
 </p>
 
 <p align="center">
@@ -26,21 +26,35 @@ When the service confirms the write, Dawnray saves the original comment ID and t
 
 ## Installation
 
-Choose one PyPI package for **Beta 2** in a Python 3.12+ virtual environment.
+Use a fresh Python 3.12+ environment. From the repository root, choose the command for your application.
 
-For **Python tools and agents**, install [dawnray-runtime](https://pypi.org/project/dawnray-runtime/0.1.0b2/). The core uses only the Python standard library.
-
-```sh
-python -m pip install dawnray-runtime==0.1.0b2
-```
-
-For **LangChain or LangGraph**, install [langchain-dawnray](https://pypi.org/project/langchain-dawnray/0.1.0b2/) directly. Pip installs the matching runtime and both frameworks.
+**Python tools and agents** use the standard-library runtime.
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install .
 ```
 
-[GitHub release files and checksums](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2) · [Offline and source installation](docs/integration.md#installation)
+**LangChain and LangGraph** use the adapter and matching runtime.
+
+```sh
+python -m pip install . ./integrations/langchain
+```
+
+For a published version, see [PyPI and offline installation](docs/integration.md#installation). Before switching versions, [finish outstanding operations](docs/integration.md#snapshot-format-and-upgrades) with the packages, journal and checkpoints that recorded them.
+
+## Verify recovery after a lost reply
+
+Run this command from the root of the matching checkout or extracted source distribution. The example uses temporary local files and needs neither model credentials nor access to GitHub. The wheel alone does not include the script.
+
+```sh
+python examples/07_lost_reply.py
+```
+
+`Worker exits before reply` is the expected interruption. The parent restarts the worker automatically. Blind replay leaves two comments. Manual lookup and Dawnray each leave one and notify once about the original ID. At `Outcome unknown`, Dawnray should still show zero notifications.
+
+[Compare service records](docs/experiment.md) · [Run a single operation with just the wheel](docs/execution.md)
+
+![Restarting the worker and recovering the original comment before notifying the reviewer](docs/restart.gif)
 
 ## Choose an entry point
 
@@ -62,12 +76,8 @@ operations = (
 )
 ```
 
-The [integration guide](docs/integration.md) covers permissions, [durable storage](docs/sqlite.md) and reconciliation. Keep one active worker per operation. Resume tasks with the same version of Dawnray that saved them.
+Keep one active worker per operation. The [graph adapter](integrations/langchain/README.md#operation-identity) scopes receipts to a thread by default. Use `identity_mode="business"` with a trusted scope, a stable key and an authorization callback to hand an operation to another thread. See the [integration guide](docs/integration.md) for permissions, [durable storage](docs/sqlite.md) and reconciliation.
 
-## Recovery in practice
-
-In the [lost reply experiment](docs/experiment.md), a worker exits immediately after a simulated service commits a comment. Blind replay leaves two comments. Manual lookup and Dawnray each leave one and send the notification with the original comment ID.
-
-![Restarting the worker and recovering the original comment before notifying the reviewer](docs/restart.gif)
+If you lose the reply to a write, use the same operation identity to [recover the call](docs/execution.md#recover-a-call) before the deadline. If the outcome is still unknown when the deadline passes, [inspect the pending write](docs/execution.md#inspect-an-expired-write). This read-only check never resends the request or resumes the workflow. For troubleshooting, [view the tool history](docs/sqlite.md#tool-events).
 
 [Recover a graph across processes](integrations/langchain/examples/README.md) · [More integrations](community/README.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release process](RELEASING.md)

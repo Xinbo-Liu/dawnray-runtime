@@ -6,43 +6,54 @@
 
 ## 安装
 
-请在虚拟环境中使用 Python 3.12 或更高版本。本指南的代码只用到[核心包](https://pypi.org/project/dawnray-runtime/0.1.0b2/)。从 PyPI 安装 Beta 2 后，使用 `dawnray_runtime` 导入。
+使用 Python 3.12 或更高版本创建虚拟环境。本文示例只需核心包，导入名为 `dawnray_runtime`。在包含 `pyproject.toml` 的源码根目录运行以下命令。
 
 ```sh
-python -m pip install dawnray-runtime==0.1.0b2
+python -m pip install .
 ```
 
-如果要接入已有的 LangChain 智能体或 LangGraph 工作流，直接安装[适配器](https://pypi.org/project/langchain-dawnray/0.1.0b2/)即可。pip 会一并安装同版核心包。从 `langchain_dawnray` 导入[工具节点](../integrations/langchain/README.md)，从 `langchain_dawnray.middleware` 导入[中间件](../integrations/langchain/middleware.md)。
+如果要接入 LangChain 或 LangGraph，改用下方命令一次安装两个包。从 `langchain_dawnray` 导入[工具节点](../integrations/langchain/README.md)，从 `langchain_dawnray.middleware` 导入[中间件](../integrations/langchain/middleware.md)。
 
 ```sh
-python -m pip install langchain-dawnray==0.1.0b2
+python -m pip install . ./integrations/langchain
 ```
+
+pip 可能联网下载构建工具和框架依赖。使用发行包时，请选用对应[源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases)中的指南和示例。下文的 `VERSION` 代表所选发行包的版本号，不含标签前缀 `v`。
+
+### 从 PyPI 安装
+
+只使用[核心包](https://pypi.org/project/dawnray-runtime/)时，执行 `python -m pip install "dawnray-runtime==VERSION"`。使用[适配器](https://pypi.org/project/langchain-dawnray/)时，执行 `python -m pip install "langchain-dawnray==VERSION"`。适配器精确依赖同版核心包，选定版本前请确认两个包均已发布。
 
 ### 离线安装
 
-从 [Beta 2 发布页](https://github.com/Xinbo-Liu/dawnray-runtime/releases/tag/v0.1.0b2)下载核心包的 wheel 和 `SHA256SUMS.txt`。核对 wheel 的 SHA-256 与清单中的对应值一致后，在下载目录运行以下命令。
+只安装核心包时，从同一发布页下载 wheel 和 `SHA256SUMS.txt`。核对 wheel 的 SHA-256 与清单一致后，在下载目录运行以下命令。
 
 ```sh
-python -m pip install --no-index --no-deps ./dawnray_runtime-0.1.0b2-py3-none-any.whl
+python -m pip install --no-index --no-deps ./dawnray_runtime-VERSION-py3-none-any.whl
 ```
 
-离线接入 **LangChain 或 LangGraph** 时，请在能联网的机器上新建一个空目录，用以下命令把适配器、同版核心包和框架依赖一并下载到 `wheelhouse`。这台机器的操作系统、处理器架构和 Python 版本应与目标机器一致。
+安装适配器时，在操作系统、处理器架构和 Python 版本与目标机器一致的联网机器上，准备空目录 `wheelhouse`。以下命令会同时下载适配器、核心包和框架依赖。
 
 ```sh
-python -m pip download --only-binary=:all: --dest ./wheelhouse langchain-dawnray==0.1.0b2
+python -m pip download --only-binary=:all: --dest ./wheelhouse "langchain-dawnray==VERSION"
 ```
 
-将整个 `wheelhouse` 目录复制到目标机器。用同一发布页的 `SHA256SUMS.txt` 和 `LANGCHAIN-SHA256SUMS.txt` 分别核对核心包和适配器的 wheel，然后在 `wheelhouse` 的上级目录执行以下命令。
+用同一发布页的 `SHA256SUMS.txt` 和 `LANGCHAIN-SHA256SUMS.txt` 分别核对核心包和适配器的 wheel。将整个目录复制到目标机器，在其上级目录执行以下命令。
 
 ```sh
-python -m pip install --no-index --find-links ./wheelhouse langchain-dawnray==0.1.0b2
+python -m pip install --no-index --find-links ./wheelhouse "langchain-dawnray==VERSION"
 ```
 
-### 从源码安装
+### 快照格式与升级
 
-下文引用的脚本和测试都在[源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases/download/v0.1.0b2/dawnray-runtime-0.1.0b2-source.zip)中。解压后进入包含 `pyproject.toml` 的项目根目录。只构建核心包时运行 `python -m pip install .`，同时构建核心包和适配器时运行 `python -m pip install . ./integrations/langchain`。两个包的构建都需要 `setuptools>=77`。pip 可能联网下载构建工具和框架依赖。
+快照 v1 的外层只有两个字段。`format_version` 是整数 `1`，`snapshot` 对象保存完整状态。格式版本、软件包版本和 SQLite 提交序号各自独立。
 
-恢复未完成的任务时，请沿用保存快照时的版本。新任务可以使用升级后的版本。
+`dumps_snapshot` 在编码时逐层展开数据类。每次提交都保存完整的 v1 状态。折叠上下文可以缩短模型输入，快照仍保留原始消息供授权回读。
+
+- **识别记录。** 缺少版本或版本不受支持时，`loads_snapshot` 抛出 `dawnray_runtime.snapshot.UnsupportedSnapshotVersion`，它是 `ValueError` 的子类。数据损坏时抛出 `ValueError`。两种情况都要保留原记录并停止接管。只有记录确实不存在时才可新建操作。
+- **核对历史。** 文本必须能以 UTF-8 编码。每个任务都要按唯一调用编号和工具名配对历史回执，包括已经结束的子任务。只有最后一批中仍待处理的调用可以缺少回执。
+- **从 SQLite 恢复。** 使用 [`SQLiteJournal.load`](sqlite.md#读取失败和写入冲突) 核对快照与对应的提交事件。单独解码 JSON 无法确认两者来自同一次提交。缺少提交摘要的日志由原版本处理。
+- **切换版本。** 升级前暂停新请求，用原软件包、日志、图检查点和身份配置完成或核实已有操作，包括图仍可能读取回执的写入。无法核实的写入继续暂停。更换日志、键或身份模式可能重复写入。新版本只接收新操作。回退时保留能处理 v1 任务的配套软件包。
 
 ## 接入代码审查工具
 
@@ -130,7 +141,10 @@ engine = RuntimeEngine(
     authorization=AllowAllAccess(),
 )
 state = asyncio.run(engine.run())
-print(json.loads(state.job(state.root_ref).outcome_json)["answer"])
+answer = json.loads(state.job(state.root_ref).outcome_json)["answer"]
+assert answer == f"tests: {checks['tests']}"
+assert state.model_calls == 2 and state.tool_calls == 1
+print(answer)
 ```
 
 运行后输出 `tests: 128 passed`，这是本地数据里记录的测试结果。`AllowAllAccess` 批准任务的授权请求，`definitions(job)` 进一步限定了该任务可以使用的工具操作。
@@ -141,16 +155,16 @@ print(json.loads(state.job(state.root_ref).outcome_json)["answer"])
 
 上面的 [MemoryJournal](../src/dawnray_runtime/local.py) 将进度保存在进程内存里，进程退出时这份记录也会消失。要让新进程接手任务，可以把日志接到应用已有的持久存储上。
 
-Dawnray 用一份快照保存任务当前的状态，包括消息、工具调用和已用额度。应用接收任务时先保存初始快照。之后，日志须拒绝已失效的前态，同一实例也不能用旧快照覆盖新尝试。过期任务不得通过核实重启。执行进度变化时，Dawnray 会调用 `journal.save(snapshot, event, expected=previous)`。
+快照保存任务的消息、工具调用和已用额度。如果任务在开始执行前就需要持久记录，请在受理时保存初始快照。执行期间，引擎通过 `journal.save(snapshot, event, expected=previous)` 提交进度。
 
-在 `save` 中，用 `dumps_snapshot(snapshot)` 将快照编码成 JSON，把它与本次事件一起提交，等提交成功后再返回。如果多个进程共用日志，在同一事务中检查当前进程的写入权和快照版本。
+在 `save` 中，用 `dumps_snapshot` 编码快照。在同一事务内检查写入权和预期的前一份状态，再一并提交快照和事件。即使复用同一个日志实例，也要拒绝用过期状态覆盖较新的进度。提交成功后再返回。
 
 ### 读取进度
 
 新进程取得写入权后，从可信日志中读取最近一次提交的快照，使用与保存时相同的 Dawnray 版本。把快照文本传给下面的 `resume`，新引擎就会沿用原任务的截止时间和剩余调用次数。
 
 ```python
-from dawnray_runtime import RuntimeEngine, loads_snapshot
+from dawnray_runtime import RuntimeEngine, dumps_snapshot, loads_snapshot
 
 
 async def resume(saved_json, *, model, tools, journal, authorization):
@@ -164,11 +178,21 @@ async def resume(saved_json, *, model, tools, journal, authorization):
     return await engine.run()
 ```
 
+用上面已经完成的任务验证恢复结果。重读后答案保持一致，模型和工具的调用次数均不增加。
+
+```python
+restored = asyncio.run(resume(
+    dumps_snapshot(state), model=engine.model, tools=engine.tools,
+    journal=engine.journal, authorization=engine.authorization,
+))
+assert restored == state
+```
+
 ### 恢复时会发生什么
 
 如果日志中已有 `tests: 128 passed`，新进程会直接使用这个结果。如果日志只记录了 `read_check` 已经开始，Dawnray 就要判断能否再次读取。
 
-Dawnray 会核对两件事。第一，模型提出请求时，这项操作是否允许重试。第二，现在的工具定义是否仍然允许重试。两次都允许，而且当前任务仍有权限、时间和调用次数时，Dawnray 才会再次调用工具。每次重试都会消耗一次调用额度。
+原计划禁止重试时，结果未知的调用会直接阻塞，无需在线查询该工具。允许重试时，还须确认当前策略同样允许，并检查当前权限、剩余时间和调用额度。下表列出工具调用中断后的处理方式。
 
 | 中断时的情况                       | 恢复后的行为                                                                                                               |
 |------------------------------------|----------------------------------------------------------------------------------------------------------------------------|
@@ -186,7 +210,16 @@ Dawnray 会核对两件事。第一，模型提出请求时，这项操作是否
 
 回查外部结果和等待日志提交共用原任务的截止时间。若等待超时，先等原写入结束，再加载最新快照。此时回执可能已经保存。
 
-使用 [SQLite 日志](sqlite.md#单机持久化) 时，等原执行者停止后再用新实例加载最新快照。任务因 `tool_result_unknown` 阻塞时，将决定绑定到对应的 `attempt_ref`。由可信服务根据 `record.reference` 回查。已生效时返回原始 `ToolResult`，不确定时返回 `None`。只有确认之前的请求均未生效且不会迟到生效，才返回 `NotApplied()`。暂时搜索不到记录不足以证明未执行。核实前后都会复核权限。
+使用 [SQLite 日志](sqlite.md#单机持久化) 时，等原执行者停止后再用新实例加载最新快照。读取 `record = state.job(job_ref).blocked_call`，若为 `None`，当前没有可核实的阻塞尝试。将决定绑定到 `record.attempt_ref`，使用 `record.reference` 向可信服务回查。回查前后都要复核权限。
+
+| `verify` 返回的证据         | 运行时如何处理                                                     |
+|-----------------------------|--------------------------------------------------------------------|
+| `None`，包括暂时查不到记录  | 保持阻塞，不写日志。                                               |
+| `NotApplied()`              | 仅在服务确认此前所有尝试均未生效且不会迟到生效时，才允许重新执行。 |
+| 带终态的原始 `ToolResult`   | 直接提交终态。子任务无需占用新的并发名额。                         |
+| 不带终态的原始 `ToolResult` | 保存回执并继续任务，跳过已经确认的调用。                           |
+
+若继续执行子任务会超出 `active_children`，运行时报告 `runtime_active_children_exceeded`，日志保持原样。等名额释放后，重新加载并核实同一次尝试。
 
 ```python
 from dawnray_runtime.reconciliation import NotApplied, reconcile_call
@@ -203,6 +236,12 @@ async def settle(state, job_ref, attempt_ref, verify, journal, authorization):
 
 在同一个日志实例上把返回的快照交给新引擎。模型任务恢复时仍需提供模型，即使当前工具已经返回结果。确认未执行时，仅允许在原权限和预算约束下再尝试一次。再次中断必须重新核实。父任务已关闭的子任务不能重启。
 
+### 核实已过期的工具调用
+
+执行者退出后，可[只读核实](execution.md#核实过期写入)未决写入。进程可能在写入阻塞事件前退出，此时任务仍在运行状态。原生任务通过 `dawnray_runtime.inspection` 的 `NativeTarget(root_ref=..., job_ref=..., call=..., operation_id=...)` 指定原 `ToolCall` 与原操作标识。宿主须独立复核资源及读取权限。内置智能体工具不适用。
+
+父任务已关闭时，也可在获权后核实未决子调用，父子任务均不会重启。按任务读取[执行历史](sqlite.md#工具事件)时只传根标识和任务标识。登记、服务生效与取得回执是不同事实，不能把登记次数当作生效次数。
+
 ## 适配器接口
 
 | 接口                                                                  | 接口行为                                             |
@@ -213,6 +252,8 @@ async def settle(state, job_ref, attempt_ref, verify, journal, authorization):
 | [RuntimeAuthorizationPort](../src/dawnray_runtime/execution_ports.py) | 任务恢复、模型请求和工具调用前复核权限，失权时中断。 |
 
 ### 如何控制工具访问
+
+授权回调通过时返回 `None`，拒绝时抛出异常。返回布尔值或其他值会触发 `PermissionError`。需要中断整棵任务树时，抛出 `RuntimeExecutionInterrupted`。根任务已停止时，`run()` 直接返回快照，应用须自行检查对已保存结果的访问权限。
 
 - 单操作工具可以省略 `selector`、`owner` 和 `category`。内置的 `FlatToolCatalog` 支持扁平对象，字段类型包括字符串、整数、数值和布尔值。它可以检查必填项、额外字段、枚举、数值范围和字符串长度。
 - 如果工具使用嵌套参数，可以实现 [ToolCatalogPort](../src/dawnray_runtime/tool_catalog.py)。把 [AGENT_TOOL_SPECS](../src/dawnray_runtime/tool_specs.py) 和应用工具一起注册到目录中。引擎已经提供内置工具的处理器，应用只需绑定自己的处理器。
@@ -227,14 +268,40 @@ async def settle(state, job_ref, attempt_ref, verify, journal, authorization):
 
 模型读完需要的资料后，再设置 `ModelRequestContext.response_schema_json`。此时 `StructuredModelRequest` 保留已有的折叠索引，不再折叠新资料，也不再提供工具。完整回答应为 JSON 对象，键名唯一，数值有限。适配器按 Schema 校验字段，不符时抛出 `ModelResponseInvalid`。流式内容可以在校验和授权后统一发布。
 
-### 任务并发与结束条件
+### 模型请求日志
 
-- 一个引擎同时运行一个 `run()`。父子任务共享截止时间和调用次数。`delegation_depth` 控制委派深度，`active_children` 控制整棵任务树同时运行的子任务数。调用外部服务时，可用 [remaining_execution_seconds](../src/dawnray_runtime/execution_budget.py) 设置超时上限。
-- 引擎在 `model_started` 时计入一次模型尝试。如果保存期间可用工具发生变化，引擎会重新构建请求，已登记的尝试仍然计数。模型完成本轮回答后，后台任务继承的正文和观测回调随之失效。
-- 引擎先核对计划中的操作和参数。工具不可用、参数无效或目录校验失败时，宿主返回标有 `rejected=True` 的 `ToolResult`。引擎在 `tool_rejected` 中一次保存拒绝回执并扣除一份工具额度，无需创建执行标识。若重试被拒绝，之前结果未知的调用仍需核实。
-- 通过校验后，`tool_started` 登记一次尝试并扣除一份额度。引擎随即复核权限和工具绑定。若保存期间发生变化，本次调用可能停止派发，额度只计一次。
-- 工具可以返回 `completed`、`waiting_input` 或 `blocked`。引擎在 `tool_completed` 时一起保存任务状态和工具结果，同一轮后续工具保持未执行。`blocked` 允许空正文。
-- `finalize` 可以返回非空的修改建议并省略终态，让模型修订回答。如果返回终态，引擎记录 `job_finished`。当快照中只有回答时，恢复后可能再次校验同一份回答。终态已经保存时，引擎直接返回已有结果。
+默认情况下，`model_started` 包含通过预检的完整模型请求，包括当轮可见的消息、工具定义、宿主观测和适用的输出约束。登记不能证明请求已派发。
+
+`SQLiteJournal` 会保存事件及其私有载荷。示例中的 `MemoryJournal` 只保留最新快照。`read_tool_history` 只返回工具事件。存储的请求可能包含私有续接内容，请按原始输入的权限保护。
+
+长任务可能反复记录相同的历史。创建 `RuntimeEngine` 时可用 `log_first_n_model_requests` 控制记录范围。
+
+- 省略或传入 `None`，每次登记都保留完整请求。
+- 传入正整数，例如 `log_first_n_model_requests=10`，只保留前 10 次登记的完整请求。之后仍写入 `model_started`，载荷为 `{}`。
+- 传入 `0`，从第一次登记起就使用 `{}`。负数、布尔值和其他非整数会触发 `ValueError`。
+
+根任务和所有子任务按提交顺序共享快照中的 `model_calls` 计数。重试和修订每次登记都计数。接管时若要沿用限制，请再次传入同一参数。调整参数只影响后续登记，不重置计数，也不改写历史。
+
+该参数只控制 `model_started` 的请求正文。即使设为 `0`，快照、回复和工具事件仍可能包含私有数据。省略的请求可能含有仅当轮有效的观测，无法保证从快照还原。模型输入和恢复规则均不受影响。
+
+### 模型尝试与恢复
+
+引擎构建请求时会核对当前目录和处理器绑定。预检失败不消耗调用次数。写入 `model_started` 时计入一次尝试，随后引擎检查已保存任务的权限，并重新核对可用工具。
+
+- **可用工具变化。** 引擎记录本次未派发，在剩余额度内重新构建请求。
+- **生成前检查权限或读取目录时抛出异常。** 如果任务仍在运行且日志可以提交，引擎写入 `model_failed`，记录 `dispatched=false` 和 `reason=model_not_dispatched`。根任务的调用方会收到异常。恢复访问权限后重读日志，原截止时间不变，已用次数不退还。
+- **派发结果未知。** 提交被取消或结果无法确认时，先重读日志。生成后撤权不能证明请求未发出。若 `model_inflight` 仍为真，恢复时通常会阻塞任务并报告 `model_result_unknown`。当 `response_context_json` 已设置且 `correcting_response` 为假时，最终正文生成阶段不提供工具，可以在原额度内重新生成。
+
+本轮模型调用结束后，后台任务继承的正文和观测回调随之失效。
+
+### 工具派发与任务结束
+
+- 写入 `tool_started` 前，引擎先检查计划中的操作和参数。工具不可用、参数无效或目录校验失败时，宿主返回标有 `rejected=True` 的 `ToolResult`。首次尝试在登记前被拒绝时，`tool_rejected` 一次保存回执并扣除一份额度，无需创建执行标识。若重试被拒绝，之前结果未知的调用仍需核实。
+- `tool_started` 登记一次尝试并扣除一份额度。派发前，引擎复核权限、工具身份、生命周期、参数约束、操作策略，以及登记的处理器和可选校验器。撤销、替换或重复绑定都会阻止派发，额度只计一次。
+- 工具可以用 `completed`、`waiting_input` 或 `blocked` 结束任务。引擎在 `tool_completed` 时一并保存状态和结果，同一轮后续调用保持待执行。`blocked` 允许空正文。
+- `finalize` 可以返回非空建议并省略终态，让模型修订回答。返回终态时，引擎记录 `job_finished`。快照中只保存了回答时，恢复后可能再次校验这份回答。
+
+一个引擎同一时间只运行一个 `run()`。父子任务共享截止时间和调用次数。`delegation_depth` 控制委派深度，`active_children` 控制整棵任务树同时运行的子任务数。调用外部服务时，可用 [remaining_execution_seconds](../src/dawnray_runtime/execution_budget.py) 设置超时上限。
 
 ## 代码审查示例
 

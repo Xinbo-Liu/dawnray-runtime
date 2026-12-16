@@ -1,6 +1,7 @@
 """通过引擎中断、快照往返和重新派发验证核实边界。"""
 
 import asyncio
+import json
 import unittest
 from dataclasses import replace
 from time import monotonic
@@ -12,6 +13,7 @@ from dawnray_runtime.execution_budget import ExecutionBudget, bind_execution_bud
 from dawnray_runtime.local import AllowAllAccess
 from dawnray_runtime.reconciliation import NotApplied, reconcile_call
 from dawnray_runtime.state import JobStatus, ToolResult
+from dawnray_runtime.tool_events import read_attempt
 from test_execution_recovery import Journal, Model, Tools, call, engine, snapshot, turn
 
 
@@ -37,6 +39,30 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
             verify=AsyncMock(return_value=evidence), journal=self.journal,
             authorization=authorization or AllowAllAccess(),
         )
+
+    async def test_confirmation_keeps_attempt_separate_from_domain_data(self):
+        """阻塞与补录均指向原尝试，领域回执中的同名字段不具备身份含义。"""
+        receipt = '{"execution_ref":"domain","attempt_ref":"private","amount":12.1234567890123456789,"rate":1e-400}'
+        await self.resolve(ToolResult("verified", record_json=receipt))
+        events = [e for e in self.journal.events if e.call_ref == "one"]
+        self.assertEqual([e.kind for e in events], ["tool_started", "job_blocked", "tool_reconciled"])
+        for event in events:
+            attempt = read_attempt(event)
+            self.assertEqual((attempt.attempt_ref, attempt.attempts, attempt.absent_through), (self.attempt, 1, 0))
+        self.assertEqual(json.loads(events[-1].payload_json, parse_float=str)[2], json.loads(receipt, parse_float=str))
+
+    async def test_invalid_authorization_result_stops_lookup_or_evidence_commit(self):
+        """回查前和采用证据前独立验证权限，返回布尔值不能解锁未决尝试。"""
+        before = self.journal.value
+        for results in ([False], [None, False]):
+            access = AllowAllAccess()
+            access.check = AsyncMock(side_effect=results)
+            lookup = AsyncMock(return_value=ToolResult("verified"))
+            with self.assertRaises(PermissionError):
+                await reconcile_call(before, job_ref=before.root_ref, attempt_ref=self.attempt,
+                                     verify=lookup, journal=self.journal, authorization=access)
+            self.assertEqual(lookup.await_count, len(results) - 1)
+            self.assertEqual(self.journal.value, before)
 
     async def test_model_plan_cannot_turn_into_a_host_operation(self):
         """工具回执已提交但确认丢失时，恢复仍需要原模型生成最终答复。"""
@@ -75,6 +101,42 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved.tool_calls, 1)
                 self.assertEqual(len(self.journal.events), 1)
 
+    async def test_child_settlement_only_needs_capacity_when_execution_resumes(self):
+        """另一子任务占满名额时仍可结清原写入，只有重启执行才需要名额。"""
+        before = self.journal.value
+        parent = snapshot().jobs[0]
+        child = replace(before.jobs[0], job_ref="stopped", parent_ref=parent.job_ref,
+                        created_by_call_ref="delegate-1", depth=1)
+        other = replace(parent, job_ref="active", parent_ref=parent.job_ref, created_by_call_ref="delegate-2", depth=1)
+        full = replace(before, limits=replace(before.limits, active_children=1),
+                       jobs=(child, parent, other), delegations=2)
+
+        async def settle(evidence):
+            return await reconcile_call(full, job_ref=child.job_ref, attempt_ref=self.attempt,
+                                        verify=AsyncMock(return_value=evidence), journal=journal,
+                                        authorization=AllowAllAccess())
+
+        for evidence in (NotApplied(), ToolResult("continue")):
+            journal = Journal(full)
+            with self.assertRaisesRegex(ValueError, "runtime_active_children_exceeded"):
+                await settle(evidence)
+            self.assertIs(journal.value, full)
+            self.assertEqual(journal.events, [])
+
+        for status in (JobStatus.COMPLETED, JobStatus.WAITING_INPUT, JobStatus.BLOCKED):
+            with self.subTest(status=status):
+                journal = Journal(full)
+                result = ToolResult("verified", outcome=status, outcome_json="{}",
+                                    reason="review" if status is JobStatus.BLOCKED else None)
+                settled = await settle(result)
+                self.assertEqual(journal.value, settled)
+                self.assertEqual(settled.job(child.job_ref).status, status)
+                self.assertEqual(settled.job(child.job_ref).calls[0].result, result)
+                self.assertEqual(settled.job(other.job_ref), other)
+                self.assertEqual(settled.job(parent.job_ref), parent)
+                self.assertEqual(settled.tool_calls, full.tool_calls)
+                self.assertEqual([event.kind for event in journal.events], ["tool_reconciled"])
+
     async def test_recovered_response_context_reaches_final_answer(self):
         """宿主核实的答复依据应与正常回执一样保存并用于后续回答。"""
         self.journal = Journal(snapshot())
@@ -111,6 +173,13 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "unconfirmed_attempt_required"):
             await self.resolve(NotApplied())
         self.assertEqual(self.tools.calls, ["one", "one"])
+        events = [e for e in self.journal.events if e.kind in {"tool_started", "tool_not_applied"}]
+        first, proof, second = [read_attempt(e) for e in events]
+        self.assertEqual((first.attempt_ref, proof.attempt_ref, proof.absent_through),
+                         (self.attempt, self.attempt, 1))
+        self.assertEqual(second.execution_ref, first.execution_ref)
+        self.assertNotEqual(second.attempt_ref, first.attempt_ref)
+        self.assertEqual((second.attempts, second.absent_through), (2, 1))
 
     async def test_authoritative_absence_keeps_policy_and_checks_access(self):
         """确认未生效仍需核对当前操作权限，不能把策略永久升级为自动重试。"""
@@ -122,6 +191,9 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
         rejected, pending = self.journal.value.jobs[0].calls
         self.assertEqual((rejected.attempt_ref, rejected.absent_through), (self.attempt, 1))
         self.assertTrue(rejected.result.rejected)
+        event = self.journal.events[-1]
+        info = read_attempt(event)
+        self.assertEqual((info.execution_ref, info.attempt_ref, info.rejected), (rejected.reference, None, True))
         self.assertEqual((self.journal.value.tool_calls, pending.state), (2, "pending"))
         await self.run_engine()
         self.assertIn(self.tools.unavailable_result.content_text,

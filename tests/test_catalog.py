@@ -5,11 +5,24 @@ import unittest
 from dataclasses import replace
 
 from dawnray_runtime.catalog import FlatToolCatalog
-from dawnray_runtime.tool_catalog import ToolCatalogError, ToolOperation, define_tool
+from dawnray_runtime.tool_catalog import ToolCatalogError, ToolOperation, define_tool, validate_tool_bindings
 from dawnray_runtime.tool_specs import AGENT_TOOL_SPECS
 
 
 class CatalogTests(unittest.IsolatedAsyncioTestCase):
+    def test_custom_catalog_and_bindings_must_be_one_to_one(self) -> None:
+        """自定义目录也不能让相同名称的工具或处理器相互覆盖。"""
+        for declared, bound, code in (
+            (["read", "read"], ["read"], "duplicate_tool"),
+            (["read"], ["read", "read"], "duplicate_binding"),
+            (["read"], [], "missing_binding"),
+            ([], ["read"], "unexpected_binding"),
+        ):
+            with self.subTest(code=code):
+                with self.assertRaises(ToolCatalogError) as error:
+                    validate_tool_bindings(iter(declared), iter(bound))
+                self.assertEqual((error.exception.reference, error.exception.code), ("read", code))
+
     async def test_builtin_parameters_respect_types_and_bounds(self) -> None:
         """整数参数拒绝布尔值，委派角色和消息页范围服从各自的工具定义。"""
         catalog = FlatToolCatalog(AGENT_TOOL_SPECS)
