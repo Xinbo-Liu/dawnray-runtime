@@ -31,7 +31,7 @@ python integrations/langchain/examples/disk_recovery.py
 - Keep the [English](README.md) and [Chinese](README.zh-CN.md) READMEs, both integration guides, the [runtime](PYPI.md) and [adapter](integrations/langchain/README.md) package descriptions and the [changelog](CHANGELOG.md) consistent with the APIs and installation commands. Use the [release checklist](RELEASING.md#prepare-a-version) for version updates.
 - The runtime uses only the Python standard library. Install type checking and packaging tools separately for local checks.
 
-CI builds the core and adapter from one Git tree. Linux, Windows and macOS verify the same files. Each system checks the core offline, including the restart scenarios, examples and documentation snippets, then installs the adapter and runs framework tests and a cross-process graph. The [release guide](RELEASING.md) describes the same checks for a local build.
+For each pull request and push to `main`, CI builds the core and adapter together. Linux, Windows and macOS (ARM64) verify the same files. Each system checks the core offline, including the restart scenarios, examples and documentation snippets, then installs the adapter and runs framework tests and a cross-process graph. Only a successful `main` push can supply the files for a release. See the [release guide](RELEASING.md) for local checks and publication.
 
 ## Integration feedback
 

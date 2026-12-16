@@ -52,15 +52,15 @@ def check_adapter_version(root: Path, version: str) -> None:
         raise ValueError("adapter version and exact runtime dependency must match the release")
 
 
-def project_links(repository: str, name: str, tag: str) -> str:
-    """公开发行包指向已核对的版本标签。未打标签时使用主分支，私有构建省略项目地址。"""
+def project_links(repository: str, name: str, version: str) -> str:
+    """公开包在打标签前构建，文档链接按包版本固定到对应标签。私有构建省略项目地址。"""
     if not repository:
         return ""
     owner, _, slug = repository.partition("/")
     if slug != name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", owner):
         raise ValueError("expected the public repository owner and project name")
     url = f"https://github.com/{repository}"
-    tree = f"{url}/blob/{tag or 'main'}"
+    tree = f"{url}/blob/v{version}"
     return (
         f'\n[project.urls]\nRepository = "{url}"\nIssues = "{url}/issues"\n'
         f'Documentation = "{tree}/README.md"\nChangelog = "{tree}/CHANGELOG.md"\n'
@@ -103,7 +103,7 @@ def main() -> None:
     name, version = project["name"], project["version"]
     try:
         channel = release_channel(version, args.tag, public=bool(args.repository))
-        links = project_links(args.repository, name, args.tag)
+        links = project_links(args.repository, name, version)
     except ValueError as error:
         parser.error(str(error))
     dist = root / "dist"

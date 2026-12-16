@@ -3,11 +3,10 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: Leave blank to verify only. Repeat the protected tag to create a GitHub release.
+        description: Leave blank to preview verified files. Repeat the protected tag to publish.
         required: false
         type: string
       publish_pypi:
@@ -18,67 +17,42 @@ on:
         description: After publishing the runtime, also request approval to publish the matching LangChain adapter.
         type: boolean
         default: false
+env:
+  PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' && github.event.repository.owner.type == 'User' && vars.PUBLIC_REPOSITORY == github.repository && github.repository || '' }}
+
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' && github.event.repository.owner.type == 'User' && vars.PUBLIC_REPOSITORY == github.repository && github.repository || '' }}
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     outputs:
-      channel: ${{ steps.plan.outputs.channel }}
-      publish: ${{ steps.plan.outputs.publish }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Check version, documentation and release destination
-        id: plan
-        env:
-          CONFIRM_TAG: ${{ inputs.publish_tag }}
-          PYPI: ${{ inputs.publish_pypi }}
-          ADAPTER: ${{ inputs.publish_langchain }}
-          PROTECTED: ${{ github.ref_protected }}
-        run: |
-          channel=$(python -I scripts/build_release.py --check-only --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG")
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-          if [[ "$ADAPTER" == true && "$PYPI" != true ]]; then
-            echo "::error::Publishing the LangChain adapter also requires publishing the runtime."
-            exit 1
-          fi
-          if [[ -n "$CONFIRM_TAG" || "$PYPI" == true ]]; then
-            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -z "$PUBLIC_REPO" || "$PROTECTED" != true ||
-                  -z "$RELEASE_TAG" || "$CONFIRM_TAG" != "$RELEASE_TAG" ]]; then
-              echo "::error::Select a protected tag in the configured personal public repository and repeat its exact name."
-              exit 1
-            fi
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
       - name: Check types and build from the committed tree
         run: |
           python -m pip install build==1.6.1 setuptools==84.2.1 wheel==0.48.0 mypy==2.4.1 twine==7.0.0
           python -m mypy --python-version 3.12 src scripts
-          python -I scripts/build_release.py --no-isolation --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG" --adapter-dir "$RUNNER_TEMP/adapter"
-          python -m twine check --strict dist/*.whl dist/*.tar.gz
-          python -m twine check --strict "$RUNNER_TEMP"/adapter/*.whl "$RUNNER_TEMP"/adapter/*.tar.gz
+          python -I scripts/build_release.py --no-isolation --repository "$PUBLIC_REPO" --adapter-dir adapter
+          python -m twine check --strict dist/*.whl dist/*.tar.gz adapter/*.whl adapter/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-candidate
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: langchain-candidate
-          path: ${{ runner.temp }}/adapter/
+          path: |
+            dist/
+            adapter/
           if-no-files-found: error
           retention-days: 14
 
@@ -91,48 +65,99 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
+      - *checkout
+      - *python
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-candidate
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: langchain-candidate
-          path: adapter
+          artifact-ids: ${{ needs.build.outputs.artifact }}
       - name: Verify both packages, run the core offline and recover a graph across processes
         run: python -I scripts/verify_release.py --adapter-dir adapter
 
+  candidate:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      run: ${{ steps.plan.outputs.run }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+    steps:
+      - *checkout
+      - *python
+      - name: Select the verified main build for this commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          CONFIRM_TAG: ${{ inputs.publish_tag }}
+          PYPI: ${{ inputs.publish_pypi }}
+          ADAPTER: ${{ inputs.publish_langchain }}
+          PROTECTED: ${{ github.ref_protected }}
+        shell: bash
+        run: |
+          if [[ "$ADAPTER" == true && "$PYPI" != true ]]; then
+            echo "::error::Publishing the adapter also requires publishing the runtime."
+            exit 1
+          fi
+          if [[ -n "$CONFIRM_TAG" || "$PYPI" == true ]]; then
+            if [[ -z "$PUBLIC_REPO" || "$PROTECTED" != true || -z "$RELEASE_TAG" || "$CONFIRM_TAG" != "$RELEASE_TAG" ]]; then
+              echo "::error::Select the protected release tag in the public repository and repeat its exact name."
+              exit 1
+            fi
+          fi
+          channel=$(python -I scripts/build_release.py --check-only --repository "$PUBLIC_REPO" --tag "$RELEASE_TAG")
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          workflow=$(gh api "$actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)
+          run=$(gh api "$actions/workflows/$workflow/runs?branch=main&event=push&head_sha=$GITHUB_SHA" |
+            jq -er '.workflow_runs[0] as $run |
+              if .total_count == 1 and $run.head_sha == env.GITHUB_SHA and $run.conclusion == "success"
+              then $run.id else error("Expected one successful main push for this commit") end')
+          artifact=$(gh api "$actions/runs/$run/artifacts" |
+            jq -er '.artifacts[0] as $file |
+              if .total_count == 1 and $file.name == "release-candidate" and $file.expired == false
+              then $file.id else error("Expected one unexpired release candidate") end')
+          printf 'channel=%s\nrun=%s\nartifact=%s\n' "$channel" "$run" "$artifact" >> "$GITHUB_OUTPUT"
+          echo "Commit $GITHUB_SHA · [Artifact $artifact from run $run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run/artifacts/$artifact)" >> "$GITHUB_STEP_SUMMARY"
+
+  preview:
+    needs: candidate
+    if: inputs.publish_tag == ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.candidate.outputs.run }}
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+      - &checksums
+        name: Check both distribution manifests
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          (cd adapter && sha256sum --check LANGCHAIN-SHA256SUMS.txt)
+
   release:
-    needs: [build, check]
-    if: github.event_name == 'workflow_dispatch' && needs.build.outputs.publish == 'true'
+    needs: candidate
+    if: inputs.publish_tag != ''
     runs-on: ubuntu-latest
     environment: github-release
     permissions:
+      actions: read
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-candidate
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: langchain-candidate
-          path: adapter
+      - *download
+      - *checksums
       - name: Release the verified files with the current changelog entry
         env:
           GH_TOKEN: ${{ github.token }}
-          CHANNEL: ${{ needs.build.outputs.channel }}
+          CHANNEL: ${{ needs.candidate.outputs.channel }}
         run: |
           set -eo pipefail
-          (cd dist && sha256sum --check SHA256SUMS.txt)
-          (cd adapter && sha256sum --check LANGCHAIN-SHA256SUMS.txt)
           flags=()
           case "$CHANNEL" in
             Beta) flags=(--prerelease --latest=false) ;;
@@ -145,39 +170,32 @@ jobs:
             --verify-tag --notes-file notes.md "${flags[@]}"
 
   publish:
-    needs: release
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
+    needs: [candidate, release]
+    if: inputs.publish_pypi
     runs-on: ubuntu-latest
     environment: pypi
-    permissions:
+    permissions: &publish-permissions
+      actions: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - *download
+      - *checksums
+      - name: Select runtime distributions
+        run: mkdir upload && cp dist/*.whl dist/*.tar.gz upload/
+      - &upload-pypi
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          name: release-candidate
-          path: candidate
-      - name: Select verified Python distributions
-        run: |
-          (cd candidate && sha256sum --check SHA256SUMS.txt)
-          mkdir dist
-          cp candidate/*.whl candidate/*.tar.gz dist/
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+          packages-dir: upload/
 
   publish_langchain:
-    needs: publish
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_langchain
+    needs: [candidate, publish]
+    if: inputs.publish_langchain
     runs-on: ubuntu-latest
     environment: pypi
-    permissions:
-      id-token: write
+    permissions: *publish-permissions
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: langchain-candidate
-          path: adapter
-      - name: Select the verified adapter distributions
-        run: |
-          (cd adapter && sha256sum --check LANGCHAIN-SHA256SUMS.txt)
-          mkdir dist
-          cp adapter/langchain_dawnray-*.whl adapter/langchain_dawnray-*.tar.gz dist/
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      - *download
+      - *checksums
+      - name: Select adapter distributions
+        run: mkdir upload && cp adapter/*.whl adapter/*.tar.gz upload/
+      - *upload-pypi

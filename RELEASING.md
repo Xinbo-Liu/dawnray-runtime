@@ -41,7 +41,7 @@ The build reads `HEAD` and writes four files to `dist/`.
 | Wheel               | Installable runtime built from the source distribution               |
 | `SHA256SUMS.txt`    | SHA-256 digests of the three archives                                |
 
-The default build omits project URLs. For a Beta or stable build, `--repository OWNER/dawnray-runtime` adds the confirmed public links to the exported package metadata. The checkout stays unchanged. Pass `--tag` with the exact version prefixed with `v` to pin the documentation and changelog links to that release. Untagged public builds link to `main`.
+The default build omits project URLs. For a Beta or stable build, `--repository OWNER/dawnray-runtime` adds public links to the exported runtime metadata. The documentation and changelog point to `v<VERSION>` from the package version, even before the tag exists. Use `--tag` to check that a selected tag matches this version. The checkout stays unchanged.
 
 ## Verify a candidate
 
@@ -63,9 +63,20 @@ Set the public repository's `PUBLIC_REPOSITORY` Actions variable to its full `OW
 
 1. Freeze the candidate commit. Check the version, source ZIP, license, attribution, public commit identity, documentation and test data. Inspect the full tree for private information. Verify the same pair of wheels on Linux, Windows and macOS.
 2. Export the reviewed source ZIP. For the first release, commit its contents as a new root. For later releases, start from public `main`, reconcile contributions and review the complete diff, including removed files. Each version has one reviewed source commit. Keep subsequent documentation corrections separate from that commit. Keep the mapping between the private candidate and public commit in the private repository.
-3. Compare the proposed public Git tree with the approved tree before pushing. Resolve differences in the candidate and repeat verification. After the public build passes, tag the approved public commit `v<VERSION>`. Pushing a tag runs verification only.
-4. Run **Verify runtime** manually on the protected tag. Leave `publish_tag` blank for verification only. Repeat the exact tag in `publish_tag` to request a GitHub release. Leave both upload options off for GitHub alone. For both PyPI packages, enable `publish_pypi` and `publish_langchain` in this same run.
-5. The manual run builds both packages once. Each platform first checks the runtime offline and then installs the adapter with framework dependencies. Review both artifacts, links, checksums and release notes before approving `github-release`. GitHub receives the four core files plus the adapter wheel, source distribution and `LANGCHAIN-SHA256SUMS.txt`. A Beta is marked as a prerelease and leaves the latest stable release in place.
+3. Compare the proposed public Git tree with the approved tree before pushing. Resolve any differences in the candidate and repeat verification. Push the reviewed commit to public `main`.
+
+## Publish the verified files
+
+A push to `main` builds both packages once and uploads one `release-candidate` artifact. Linux, Windows and macOS (ARM64) check the same artifact. Pull requests run the same checks, but their artifacts cannot be published.
+
+1. Wait for **Verify runtime** to succeed on the public `main` commit. Review the seven files in `dist/` and `adapter/`, including both checksum manifests. Confirm the version, package links and first changelog entry.
+2. Tag that exact commit `v<VERSION>` and push the protected tag. Pushing a tag starts no additional build.
+3. Run **Verify runtime** manually on that tag. Repeat the tag in `publish_tag` to request a GitHub release. Leave both upload options off for GitHub alone. For both PyPI packages, enable `publish_pypi` and `publish_langchain` in the same run.
+4. Use the candidate job summary to check the source commit and artifact before approving `github-release`. The release and each PyPI job download the same artifact by ID and check its manifests. A Beta becomes a prerelease and leaves the latest stable release in place.
+
+For a read-only preview, run the workflow on `main` or the tag with all inputs blank or off. It checks the candidate and its manifests without publishing. Manual runs never rebuild the packages or repeat the platform tests.
+
+The candidate must come from one successful push to `main` in this workflow and repository at the selected commit. Artifacts are retained for 14 days. If the run or files are missing, ambiguous or expired, publication stops. Inspect the original run and rerun it if necessary. Review any replacement artifact and start a fresh publication request.
 
 ## Publish to PyPI
 

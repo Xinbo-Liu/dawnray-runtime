@@ -87,15 +87,16 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 channel("0.1.0b1", tag, public=True)
 
-    def test_public_package_links_follow_the_release_tag(self) -> None:
+    def test_public_links_are_pinned_before_the_tag_exists(self) -> None:
+        """主分支构建的公开包直接引用版本标签，发布时不再改写元数据。"""
         links = _BUILD["project_links"]
         name = "dawnray-runtime"
-        self.assertEqual(links("", name, "v0.1.0a6"), "")
+        self.assertEqual(links("", name, "0.1.0a6"), "")
         with self.assertRaises(ValueError):
-            links("example/dawnray-runtime-dev", name, "v0.1.0b1")
-        for tag in ("", "v0.1.0b1", "v1.0.0"):
-            urls = tomllib.loads(links("example/" + name, name, tag))["project"]["urls"]
-            base = f"https://github.com/example/{name}/blob/{tag or 'main'}"
+            links("example/dawnray-runtime-dev", name, "0.1.0b1")
+        for version in ("0.1.0b1", "1.0.0"):
+            urls = tomllib.loads(links("example/" + name, name, version))["project"]["urls"]
+            base = f"https://github.com/example/{name}/blob/v{version}"
             self.assertEqual(urls["Documentation"], base + "/README.md")
             self.assertEqual(urls["Changelog"], base + "/CHANGELOG.md")
 
