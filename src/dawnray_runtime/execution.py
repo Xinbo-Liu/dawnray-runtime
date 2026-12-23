@@ -1,4 +1,4 @@
-"""宿主负责规划，原生引擎执行单项工具。按宿主提供的业务身份恢复同一次操作。"""
+"""应用决定要执行哪项操作，引擎负责记录进度。重启后，应用用相同的业务键找回原操作。"""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -9,7 +9,7 @@ from time import time
 from dawnray_runtime.configuration import RuntimeConfiguration
 from dawnray_runtime.engine import RuntimeEngine
 from dawnray_runtime.errors import RuntimeExecutionInterrupted
-from dawnray_runtime.execution_budget import execution_window
+from dawnray_runtime.execution_budget import _snapshot_timeout, _timed
 from dawnray_runtime.execution_ports import RuntimeJournalPort, require_authorized
 from dawnray_runtime.identity import OperationTarget, operation_job
 from dawnray_runtime.local import LocalTools
@@ -24,50 +24,57 @@ type Reconcile = Callable[[str], Awaitable[str | NotApplied | None]]
 
 
 class ToolOutcomeUnknown(RuntimeExecutionInterrupted):
-    """外部系统可能已执行这次操作，未核实前不得继续依赖它的动作。"""
+    """服务可能已经完成操作。在核实结果之前，应暂停所有依赖这次写入的步骤。"""
 
     reason = TOOL_RESULT_UNKNOWN
 
     def __init__(self, execution_ref: str) -> None:
+        """保留各次尝试共用的执行标识，供应用向外部服务查询原请求。"""
         super().__init__(self.reason)
         self.execution_ref = execution_ref
 
 
 class _Operation(LocalTools):
-    """参数由宿主框架校验。重试与核实时沿用同一个外部执行标识。"""
+    """输入由应用框架校验。执行和核实都使用同一个标识，方便服务识别重试。"""
 
     def __init__(self, tool: str, operation: ToolOperation, invoke: Callable[[str], Awaitable[str]],
                  authorize: Authorize, validate: Callable[[], None] | None) -> None:
+        """把应用选定的操作注册为唯一可用的工具，使首次执行和恢复遵循相同的校验与重试规则。"""
         self.invoke, self.authorize = invoke, authorize
         super().__init__(define_tool(tool_ref=tool, description=tool, parameters={"type": "object"},
                                      operations=(operation,)), validate=validate)
 
     async def check(self, job: RuntimeJob) -> None:
-        """按宿主绑定的业务身份重新核对权限和原始参数。"""
+        """重新检查调用方的权限，并确认操作参数仍与应用最初提供的内容一致。"""
         await self.authorize()
 
     async def execute(self, job: RuntimeJob, call: ToolCall) -> ToolResult:
-        """这项操作就是全部计划，回执可与终态在同一事务提交。"""
+        """本次计划只有一项操作。取得回执就可以结束任务，并把两者一起提交。"""
         return ToolResult(await self.invoke(job.record_for(call).reference),
                           outcome=JobStatus.COMPLETED, outcome_json="{}")
 
     async def run(self, state: RuntimeSnapshot, journal: RuntimeJournalPort,
                   reconcile: Reconcile | None) -> RuntimeSnapshot:
-        """只核实一次阻塞的原尝试。确认未生效后重试若再次失联，必须等待新证据。"""
+        """每次恢复最多核实一次。确认未生效后若再次失去响应，须重新向服务核实。"""
         root = state.root_ref
 
         async def dispatch(plan: RuntimeSnapshot) -> RuntimeSnapshot:
-            """复用原生引擎执行宿主计划，不向模型发出请求。"""
+            """计划已由应用给出，引擎可以直接执行，无需请求模型。"""
             return await RuntimeEngine(plan, model=None, journal=journal, tools=self, authorization=self).run()
 
         if state.job(root).status is JobStatus.RUNNING:
             state = await dispatch(state)
         blocked = state.job(root).blocked_call
-        if blocked is None or reconcile is None:
+        if blocked is None:
+            return state
+        # 还没有可返回的回执。此处超时说明操作已经到期，不能误报为返回回执前的授权超时。
+        if time() >= state.deadline_unix:
+            raise _snapshot_timeout()
+        if reconcile is None:
             return state
 
         async def verify(record: CallRecord) -> ToolResult | NotApplied | None:
-            """用稳定执行标识回查，将确认的文本包装成回执，区分未生效和证据不足。"""
+            """用原执行标识查询服务。只有确认的文本才转换为回执，明确未生效和暂时未知要分开处理。"""
             evidence = await reconcile(record.reference)
             if evidence is None or type(evidence) is NotApplied:
                 return evidence
@@ -83,11 +90,16 @@ class _Operation(LocalTools):
 
 
 class ToolExecutor:
-    """按日志文件、scope 和 key 定位一次操作。宿主负责确保同一身份只有一个活动执行者。"""
+    """按日志文件、scope 和 key 找回同一项操作。应用负责确保同一时间只有一个执行者。"""
 
     def __init__(self, path: str | Path, *, configuration: RuntimeConfiguration = RuntimeConfiguration(),
                  delivery_timeout_seconds: float | None = None) -> None:
-        """固定 SQLite 日志路径。读前和交付前各自限时，默认采用 configuration 的操作时限。"""
+        """指定保存进度的 SQLite 文件。configuration 只为新操作设置截止时间和调用次数。
+
+        若提供授权回调，读取日志前和返回回执前会分别检查权限。delivery_timeout_seconds 限制
+        每次检查可以等待多久，必须是有限正数，默认使用 configuration.timeout_seconds。
+        修改这项设置不会延长原操作的执行期限。
+        """
         if str(path) in {"", ":memory:"}:
             raise ValueError("journal_file_required")
         limit = configuration.timeout_seconds if delivery_timeout_seconds is None else delivery_timeout_seconds
@@ -97,41 +109,56 @@ class ToolExecutor:
         self.path = Path(path).absolute()
         self.configuration = configuration
 
-    async def _check_delivery(self, authorize: Authorize, state: RuntimeSnapshot, *, cached: bool) -> None:
-        """当次交付沿用操作期限。已保存结果可单独限时核权，绝不重开原操作。"""
-        limit = self.delivery_timeout_seconds
-        if not cached:
-            limit = min(limit, state.deadline_unix - time())
-        async with execution_window(limit, reason="delivery_timeout"):
-            await authorize()
-
     async def execute(
         self, *, scope: str, key: str, tool: str, arguments: dict[str, object],
         invoke: Callable[[str], Awaitable[str]], recovery: ToolRecovery = "block_unknown",
         reconcile: Reconcile | None = None, authorize: Authorize | None = None,
         validate: Callable[[], None] | None = None,
     ) -> str:
-        """执行或恢复同一工具和 JSON 参数绑定的操作，返回已确认的文本回执。
+        """执行或恢复一项操作，返回已确认的文本回执。
 
-        提供 authorize 时，读日志前、处理操作和交付结果时都会核权。
-        validate 只在准备派发时校验输入，读取或核实回执时跳过。
-        invoke 接收稳定的执行标识。首次调用异常向外传播，恢复时按原计划和当前策略决定能否安全重试。
-        写入仍有疑问时可用 reconcile 回查。无法确认且不能重试时抛出 ToolOutcomeUnknown。
+        scope 区分应用、租户和资源，key 标识其中一次操作。重启后请沿用原值。工具名和按统一格式
+        编码的 JSON 参数也必须匹配。若需要分别执行两次，即使参数相同也要分配两个键。
+
+        读取日志、处理操作和返回回执时都可能调用 authorize。只有返回 None 才表示允许。
+        validate 只在准备执行工具时同步校验输入。invoke 收到的执行标识在重试时保持不变。
+        读取已有回执会跳过输入校验和工具执行。即使操作已到期，仍可在权限检查通过后读取。
+
+        授权中的查询超时后，若日志确认本次未派发，且没有更早的写入待核实，可在原期限和剩余次数内
+        用原键继续。同一次回调接连遇到多项运行时超时且未能按时返回时，报告最早发生的超时。
+
+        要停止本次操作，请取消等待 execute 的任务。authorize、invoke 和 reconcile 收到
+        asyncio.CancelledError 后，应在有限时间内清理资源，再重新抛出原异常。执行器已向授权回调
+        转发取消时，授权到期不会再次打断清理。仅取消回调内部的等待后正常返回，执行器可能将其视为成功。
+        取消不会撤回请求或中断已确定的到期收尾。
+
+        validate 或 invoke 抛出普通异常时，若本轮仍有时间，调用方会收到原异常。若已经到期，
+        引擎会执行到期收尾。校验失败时不会登记新尝试，处理器报错时服务可能已收到请求。
+
+        上层时限先到时，原操作可能仍有时间。恢复时默认暂停结果未知的调用。只有原计划和
+        当前策略都允许 safe_retry，且权限、时间和剩余次数均满足要求，才会自动重试。
+
+        操作阻塞后，每次 execute 最多调用一次 reconcile。该回调按执行标识只读查询服务，
+        查到原回执则返回文本，仍无法确定则返回 None。只有此前所有尝试均未生效且今后也不可能
+        生效，才能返回 NotApplied() 允许再试一次。
+
+        原期限内结果仍未知时抛出 ToolOutcomeUnknown。操作到期仍无结果时报告 deadline_exhausted，
+        可用 inspect_expired 核实。若引擎等待日志确认回执时到期，通常也报告 deadline_exhausted。
+        已取得回执、在最后一次权限检查期间到期时报告 delivery_timeout。已确认的回执可在下次授权后读取。
         """
         target = OperationTarget(scope=scope, key=key, tool=tool, arguments=arguments)
         root, call = target.bind()
         operation = ToolOperation("execute", recovery=recovery)
 
         async def check_intent() -> None:
-            """宿主回调能接触可变实参。按原 JSON 复核，避免把改写后的操作记到原身份下。"""
+            """应用回调可以改动传入的对象。按原 JSON 复查，避免把另一项操作的结果记到原键下。"""
             if authorize is not None:
                 await require_authorized(authorize())
             target.check_arguments(call)
 
-        # 先核权再读取，避免未获授权的请求通过冲突或读取错误推断操作是否存在。
+        # 先检查权限再查日志，防止未获授权的调用方从冲突或读取错误推断某项操作是否存在。
         if authorize is not None:
-            async with execution_window(self.delivery_timeout_seconds, reason="authorization_timeout"):
-                await check_intent()
+            await _timed(check_intent, self.delivery_timeout_seconds, "authorization_timeout")
         journal = SQLiteJournal(self.path)
         state = await journal.load(root)
         if state is None:
@@ -143,14 +170,27 @@ class ToolExecutor:
                             jobs=(replace(job, messages=(*job.messages, message), calls=(record,)),))
         job = operation_job(state, call)
 
-        # 已完成操作只核对意图和交付权限，无需重建工具目录或执行引擎。
+        # 记住进入本次调用时的状态。只有此前已保存的回执可以在到期后读取。
+        # 若在本次执行结束后才判断，就会错误地放宽新结果的返回期限。
         cached = job.status is JobStatus.COMPLETED
         if not cached:
             tools = _Operation(tool, operation, invoke, check_intent, validate)
             state = await tools.run(state, journal, reconcile)
             job = state.job(root)
-        await self._check_delivery(check_intent, state, cached=cached)
-        if (pending := job.blocked_call) is not None:
+        # 只有已有回执可在操作到期后读取。结果仍未知时，区分操作到期和授权检查自身超时。
+        pending = job.blocked_call
+        limit = self.delivery_timeout_seconds
+        reason = "delivery_timeout"
+        expiry_reason = "deadline_exhausted" if pending is not None else reason
+        if not cached:
+            remaining = state.deadline_unix - time()
+            if remaining <= limit:
+                limit, reason = remaining, expiry_reason
+        await _timed(check_intent, limit, reason)
+        # 等待受单调时钟约束。授权期间系统时间也可能向前调整，返回新结果前须复查原期限。
+        if not cached and time() >= state.deadline_unix:
+            raise _snapshot_timeout(expiry_reason)
+        if pending is not None:
             raise ToolOutcomeUnknown(pending.reference)
         record, = job.calls
         if job.status is not JobStatus.COMPLETED or record.result is None or record.result.rejected:

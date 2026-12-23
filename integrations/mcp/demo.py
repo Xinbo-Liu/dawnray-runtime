@@ -1,4 +1,4 @@
-"""通过内存传输连接本地 MCP 服务，核对结构化结果、错误与重入次数。"""
+"""在内存中连接本地 MCP 服务，对照工具返回的结构化结果和服务实际收到的请求次数。"""
 
 import asyncio
 from pathlib import Path
@@ -13,7 +13,7 @@ from dawnray_runtime.execution import ToolExecutor, ToolOutcomeUnknown
 
 
 async def demo(path: Path) -> None:
-    """同一业务动作重新进入时复用结果，回执不明确时禁止再次派发。"""
+    """再次请求同一项操作时复用已保存的结果。上一次结果不明确时先暂停，避免重复写入。"""
     server = MCPServer("reviews")
     writes = []
 
@@ -28,7 +28,7 @@ async def demo(path: Path) -> None:
 
     async with Client(server) as client:
         async def publish(key: str, body: str) -> CallToolResult:
-            """模拟每次接手时创建一个新执行器。"""
+            """每次恢复都创建新执行器，确保回执确实来自日志。"""
             return await call_tool(ToolExecutor(path), client, "post", {"body": body},
                                    scope="tenant-a/reviews", key=key)
 

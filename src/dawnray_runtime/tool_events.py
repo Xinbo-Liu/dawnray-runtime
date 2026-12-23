@@ -1,4 +1,4 @@
-"""为工具事件保留执行身份。只读投影不包含工具实参、模型正文、业务键或领域回执。"""
+"""将尝试信息与业务回执分开保存。查询历史时只返回追查调用所需的标识和计数，避免暴露参数、模型正文、业务键或回执。"""
 
 from dataclasses import asdict, dataclass
 from enum import StrEnum
@@ -11,7 +11,7 @@ _FORMAT = "dawnray.tool.v1"
 
 
 class ToolEventKind(StrEnum):
-    """工具提交使用的事件名，兼作历史查询的精确筛选范围。"""
+    """写入日志和查询历史使用同一组事件名，以免误把其他任务事件当成工具调用。"""
 
     STARTED = "tool_started"
     REJECTED = "tool_rejected"
@@ -24,7 +24,7 @@ class ToolEventKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ToolAttempt:
-    """登记次数不代表服务收到请求。登记前的拒绝没有本次尝试标识。"""
+    """记录引擎登记了几次尝试。服务未必收到这些请求，登记前被拒绝的调用也没有新的尝试标识。"""
 
     tool_ref: str
     operation_id: str | None
@@ -35,7 +35,7 @@ class ToolAttempt:
     rejected: bool
 
     def __post_init__(self) -> None:
-        """历史只接受自洽的身份和计数，不从回执正文猜测缺少的字段。"""
+        """检查标识和计数能否相互印证。缺失的字段不能靠业务回执推测。"""
         for value in (self.tool_ref, self.operation_id, self.execution_ref, self.attempt_ref):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError("invalid_tool_event")
@@ -50,7 +50,7 @@ class ToolAttempt:
 
 
 def _attempt(kind: ToolEventKind, record: CallRecord) -> ToolAttempt:
-    """从调用记录投影本次尝试。登记前拒绝只保留此前尝试的计数和执行标识。"""
+    """从调用记录提取这次尝试的信息。登记前被拒绝时只沿用此前的计数和执行标识。"""
     before_start = kind is ToolEventKind.REJECTED and record.attempts == record.absent_through
     return ToolAttempt(record.call.tool_ref, record.operation_id, record.execution_ref,
                        None if before_start else record.attempt_ref, record.attempts,
@@ -69,10 +69,10 @@ def tool_event(kind: ToolEventKind, job_ref: str, record: CallRecord) -> Runtime
 
 
 def _check_transition(kind: ToolEventKind, attempt: ToolAttempt) -> None:
-    """按事件区分准入拒绝、已确认未执行和处理器返回的业务拒绝。"""
+    """区分执行前被拒绝、已确认没有执行，以及处理器执行后返回的业务拒绝。"""
     uncovered = attempt.attempts - attempt.absent_through
     if kind is ToolEventKind.REJECTED:
-        # 登记前没有本次编号。登记后若还有更早的未决尝试，引擎只能阻塞。
+        # 登记前没有本次尝试编号。若更早的请求仍有可能生效，引擎只能阻塞，不能用本次拒绝替它作结。
         expected = 0 if attempt.attempt_ref is None else 1
         if not attempt.rejected or uncovered != expected:
             raise ValueError("invalid_tool_event")
@@ -84,7 +84,7 @@ def _check_transition(kind: ToolEventKind, attempt: ToolAttempt) -> None:
 
 
 def read_attempt(event: RuntimeEvent, operation: CallRecord | None = None) -> ToolAttempt | None:
-    """核对行标识、事件内容和单操作快照。旧对象没有元数据，不能从业务字段推算身份。"""
+    """将事件内容与所在行的标识核对。对于单项操作还要比对快照。旧记录缺少标识时不能根据业务字段推算。"""
     kind = ToolEventKind(event.kind)
     payload = loads_strict_json(event.payload_json)
     if kind is ToolEventKind.BLOCKED and event.call_ref is None and isinstance(payload, dict):
@@ -102,7 +102,7 @@ def read_attempt(event: RuntimeEvent, operation: CallRecord | None = None) -> To
     attempt = ToolAttempt(**payload[1])
     _check_transition(kind, attempt)
     if operation is not None:
-        # 单操作的回执固定在最后一次尝试上。较早的事件可有不同计数，但执行身份不变。
+        # 单项操作的回执对应最后一次尝试。更早事件中的计数可能不同，但执行标识必须相同。
         if terminal:
             if attempt != _attempt(kind, operation):
                 raise ValueError("invalid_tool_event")
@@ -112,7 +112,7 @@ def read_attempt(event: RuntimeEvent, operation: CallRecord | None = None) -> To
             raise ValueError("invalid_tool_event")
     if kind is ToolEventKind.STARTED:
         call = ToolCall(**payload[2])
-        # 登记必须保存全部原始字段，不能用构造参数的默认值补齐残缺的调用。
+        # 登记时必须保存调用的全部原始字段。不能用构造函数的默认值补齐损坏的记录。
         if (asdict(call) != payload[2] or call.call_ref != event.call_ref or call.tool_ref != attempt.tool_ref
                 or (operation is not None and call != operation.call)):
             raise ValueError("invalid_tool_event")

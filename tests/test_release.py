@@ -1,4 +1,4 @@
-"""版本号相同也要核对实际源码、测试与安装内容。"""
+"""版本号相同并不保证内容相同。用源码、测试和安装文件核对待发布的包是否来自同一次构建。"""
 
 import hashlib
 import runpy
@@ -63,7 +63,7 @@ class ReleasePolicyTests(unittest.TestCase):
                b"Requires-Dist: dawnray-runtime==1.2.3\n\nGuide")
         for kind in ("wheel", "sdist"):
             self.assertEqual(check(raw, files, kind, adapter_version="1.2.3"), {})
-            # 源码和包内元数据即使彼此一致，也不能含第二个放宽的运行时依赖。
+            # 即使源码和包内元数据彼此一致，也要检查是否多了一条允许安装其他运行时版本的依赖。
             extra = files["pyproject.toml"].replace(b'1.2.3"]', b'1.2.3","Dawnray_Runtime>=1"]')
             duplicate = raw.replace(b"\n\nGuide", b"\nRequires-Dist: Dawnray_Runtime>=1\n\nGuide")
             with self.assertRaisesRegex(ValueError, "adapter version"):
@@ -179,8 +179,23 @@ class ReleaseTests(unittest.TestCase):
         (dist / "SHA256SUMS.txt").write_text("".join(lines), encoding="ascii")
         return dist
 
+    def test_manifests_cover_the_entire_upload_directory(self) -> None:
+        """即使清单中的文件都正确，目录里多余的文件也可能被一并上传，因此要检查整个目录。"""
+        dist = self.write_candidate(self.metadata())
+        check = _VERIFY["check_files"]
+        for name in ("other-1-py3-none-any.whl", "other-1.tar.gz", "notes.md"):
+            extra = dist / name
+            extra.write_bytes(b"unexpected")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "unexpected"):
+                check(dist, "sample", "1")
+            extra.unlink()
+        wheel = next(dist.glob("*.whl"))
+        wheel.write_bytes(wheel.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            check(dist, "sample", "1")
+
     def test_wheel_description_matches_committed_readme(self) -> None:
-        """包名、版本、代码与校验和都正确时，依然拒绝旧说明或重复的说明字段。"""
+        """即使包名、版本、代码和校验和都正确，也要识别过期的包说明或重复的说明字段。"""
         check = _VERIFY["check_files"]
         current = self.metadata()
         with redirect_stdout(StringIO()):
@@ -215,7 +230,7 @@ class ReleaseTests(unittest.TestCase):
                 check(self.root, self.files, {})
 
     def test_source_rejects_stale_files_even_when_names_match(self):
-        """离线解压时允许 Windows 换行，拒绝同名测试、源码、示例和文档内容漂移。"""
+        """离线解压后允许 Windows 换行差异，但同名测试、源码、示例和文档的实际内容必须一致。"""
         check = _VERIFY["checked_source"]
         self.assertEqual(check(self.root, self.archive, "sample-1"), self.files)
         for name, data in self.files.items():
@@ -230,7 +245,7 @@ class ReleaseTests(unittest.TestCase):
             check(self.root, self.archive, "sample-1")
 
     def test_source_checks_nested_projects_without_scanning_virtual_environments(self):
-        """新接入包沿用自己的源码目录，开发环境不属于发行归档。"""
+        """新加入的包按自身目录组织源码。本地开发环境中的文件不能混进发行归档。"""
         package = self.root / "integrations/another"
         (package / "lib/adapter").mkdir(parents=True)
         (package / ".venv").mkdir()

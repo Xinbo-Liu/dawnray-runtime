@@ -20,13 +20,13 @@ class Review(BaseModel):
 
 
 class LocalModel(Model):
-    """生成一条离线模型回复，供 SDK 的 Runner 派发。"""
+    """生成一条固定的本地回复，让 SDK 的 Runner 仍按正常流程调度工具。"""
 
     def __init__(self, call_id: str) -> None:
         self.call_id = call_id
 
     async def get_response(self, *args, **kwargs) -> ModelResponse:
-        """两次模型决策使用不同调用编号，请求相同业务动作。"""
+        """为同一项操作分配不同的模型调用编号，模拟重新规划。"""
         call = ResponseFunctionToolCall(
             type="function_call", name="read_tests", arguments='{"number":42}', call_id=self.call_id,
         )
@@ -38,7 +38,7 @@ class LocalModel(Model):
 
 
 async def demo(path: Path, model: str | None) -> None:
-    """模型可以重新规划同一次业务动作，但不应因此重复调用外部服务。"""
+    """即使模型两次规划时给出的调用编号不同，应用也只应向服务读取一次结果。"""
     reads = []
 
     async def read(reference: str, review: Review) -> str:

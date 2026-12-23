@@ -1,4 +1,4 @@
-"""根据模型轮次登记工具调用，复核当前操作权限并校验参数后派发。"""
+"""模型提出调用时记录当时允许的操作，实际执行前再比对目录和处理器，避免用旧计划调用已被替换的工具。"""
 
 from collections.abc import Iterable
 
@@ -33,7 +33,7 @@ _ARGUMENT_ERRORS = {
 
 def plan_calls(job: RuntimeJob, request: ModelRequest, calls: tuple[ToolCall, ...],
                selected: tuple[ToolSpec, ...]) -> tuple[CallRecord, ...]:
-    """冻结原轮允许的操作与重试资格。临时观测和折叠历史的编号均不可重复使用。"""
+    """记下本轮选中的操作和重试策略。检查调用编号时，也要计入临时观测和已折叠的历史消息。"""
     if not calls:
         return ()
     if job.response_context_json is not None or isinstance(request, StructuredModelRequest):
@@ -54,22 +54,22 @@ def plan_calls(job: RuntimeJob, request: ModelRequest, calls: tuple[ToolCall, ..
 
 
 class ToolDispatcher:
-    """使用宿主提供的编译目录和任务绑定，校验调用后派发。"""
+    """对照应用的工具目录检查调用，找出仍与原计划匹配的处理器，交给引擎执行。"""
 
     def __init__(self, tools: RuntimeToolsPort, builtins: Iterable[Binding]) -> None:
-        """目录与处理器必须完全对应，避免自动覆盖或隐式回退到未登记实现。"""
+        """建立工具和处理器的一一对应关系，防止重名的处理器互相覆盖或调用未登记的实现。"""
         self.tools = tools
         specs = tools.catalog.specs
         self._host_bindings = tuple(tools.bindings)
         bound = (*builtins, *self._host_bindings)
         validate_tool_bindings((spec.tool_ref for spec in specs), (binding.tool_ref for binding in bound))
         self._bindings = {binding.tool_ref: binding for binding in bound}
-        # 装配只取登记表。模型请求和工具派发再查当前目录，禁止重发的未决调用无需在线查询。
+        # 初始化时只读登记表。等到准备模型请求或执行工具时再查当前目录，禁止重发的调用可直接暂停。
         host_refs = {binding.tool_ref for binding in self._host_bindings}
         self._host_specs = {spec.tool_ref: spec for spec in specs if spec.tool_ref in host_refs}
 
     def host_definitions(self, job: RuntimeJob) -> list[ToolSpec]:
-        """只开放宿主当前授予、原目录已登记且可在本层执行的操作。"""
+        """从应用当前提供的工具中选出已登记的操作，并排除本层任务无权使用的操作。"""
         selected = []
         for offered in self.tools.definitions(job):
             registered = self._host_specs.get(offered.tool_ref)
@@ -81,7 +81,7 @@ class ToolDispatcher:
         return selected
 
     def reject(self, job: RuntimeJob, call: ToolCall, issue: Rejection) -> ToolResult:
-        """将准入失败翻译为当前任务可读的拒绝回执。"""
+        """把执行前的检查错误转换为当前任务可以读取的拒绝回执。"""
         if isinstance(issue, ToolCatalogError):
             if call.tool_ref in _ARGUMENT_ERRORS:
                 return ToolResult("当前编排工具无法完成校验，请使用其他可用工具。", rejected=True)
@@ -93,12 +93,12 @@ class ToolDispatcher:
         return self.tools.unavailable_call(job, call)
 
     def current_binding(self, selected: ToolSpec) -> Binding | None:
-        """模型和工具派发共用当前目录与处理器约束。目录查询失败由各自的调用方处理。"""
+        """模型选择工具和引擎执行工具时都要核对当前定义和处理器。查询失败交由各自的调用方处理。"""
         ref = selected.tool_ref
         binding = self._bindings.get(ref)
         if binding is None or not self.tools.catalog.get(ref).accepts(selected):
             return None
-        # 常规绑定是不可变元组。宿主重建绑定表时，只复核本次工具，其他工具可独立更新。
+        # 应用可能只替换了其他工具的处理器。绑定表变化时，重新核对本次工具即可。
         if ref not in self._host_specs:
             return binding
         current = self.tools.bindings
@@ -108,7 +108,7 @@ class ToolDispatcher:
         return binding if matches == [binding] else None
 
     def resolve(self, record: CallRecord, selected: ToolSpec | None) -> Binding | ToolCatalogError | None:
-        """登记前和派发前都只接受原计划绑定的操作。"""
+        """登记前和执行前都要确认，当前参数选中的操作仍与原计划一致。"""
         call = record.call
         if selected is None or selected.tool_ref != call.tool_ref or record.operation_id is None:
             return None
@@ -121,7 +121,7 @@ class ToolDispatcher:
             return error
 
     async def prepare(self, record: CallRecord, selected: ToolSpec | None) -> Binding | Rejection:
-        """校验参数和当前绑定。目录错误可转为拒绝回执，宿主输入校验抛出的异常则直接传给调用方。"""
+        """目录错误可以转换成拒绝回执。应用校验输入时抛出的异常交给引擎，由引擎检查本轮是否已到期。"""
         if selected is None:
             return None
         try:

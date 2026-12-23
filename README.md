@@ -1,7 +1,7 @@
 <h1 align="center"><img src="docs/dawnray.svg" width="40" alt=""> Dawnray</h1>
 
 <p align="center">
-  <strong>Recover interrupted tool calls in Python agents</strong><br>
+  <strong>A Python agent runtime for recoverable tool calls</strong><br>
   Python 3.12+ · Standard-library core · <a href="LICENSE">MIT</a>
 </p>
 
@@ -12,29 +12,30 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Dawnray records tool calls in Python agents. When a worker restarts, it reuses confirmed results, retries reads you have marked safe and pauses dependent calls while a write remains unconfirmed.
+Dawnray is a lightweight Python runtime that helps agents recover interrupted tool calls after a process restarts. It is particularly useful for external writes that would be costly to repeat. During recovery, Dawnray reuses confirmed results and pauses dependent steps when the outcome of a write is unknown.
 
-A code review agent posts a comment, then sends the reviewer a link. The service saves the comment, but the worker exits before receiving its ID. On restart, how can the agent find the original comment and send the link without posting twice?
+Applications can retain their existing scheduler and add recovery to selected tool calls, or use Dawnray to coordinate models, tools and subtasks.
 
-## How tool recovery fits into a workflow
+## Recovery model and scope
 
-[LangGraph checkpoints](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency) track progress through the graph. An external service can finish a write before the graph records the reply. Dawnray saves an operation ID before dispatch so your application can use the same ID to look up the result after a restart.
+An external service can complete a write before a [workflow checkpoint](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency) records the receipt. Dawnray saves an execution ID before invoking the tool. The application passes the ID to the service. Before integration, check whether the service can identify duplicate requests or retrieve the original receipt by ID. Without either capability, recovery may require manual verification.
 
-When the service confirms the write, Dawnray saves the original comment ID and the workflow can send the link. A new attempt is allowed only if the service confirms that no earlier request took effect or can take effect later. If the outcome is still unknown, the notification waits.
+A single tool can assign different [recovery policies](docs/integration.md#1-define-operations-and-recovery-policies) to its operations.
 
-![Reuse confirmed results and wait for evidence before proceeding](docs/recovery.svg)
+- **Block on an unknown outcome** (`block_unknown`) is the default. Another attempt requires confirmation that no earlier request took effect or can take effect later.
+- **Safe retry** (`safe_retry`) applies when repeating an operation has no additional effect. If both the original plan and the current policy allow a retry, the engine also checks permissions, remaining time and available attempts.
 
 ## Installation
 
-Use a fresh Python 3.12+ environment. From the repository root, choose the command for your application.
+In a fresh Python 3.12+ environment, run one of the following commands from the repository root.
 
-**Python tools and agents** use the standard-library runtime.
+**Core runtime**
 
 ```sh
 python -m pip install .
 ```
 
-**LangChain and LangGraph** use the adapter and matching runtime.
+**Core runtime and the adapter for LangChain and LangGraph**
 
 ```sh
 python -m pip install . ./integrations/langchain
@@ -42,42 +43,25 @@ python -m pip install . ./integrations/langchain
 
 For a published version, see [PyPI and offline installation](docs/integration.md#installation). Before switching versions, [finish outstanding operations](docs/integration.md#snapshot-format-and-upgrades) with the packages, journal and checkpoints that recorded them.
 
-## Verify recovery after a lost reply
-
-Run this command from the root of the matching checkout or extracted source distribution. The example uses temporary local files and needs neither model credentials nor access to GitHub. The wheel alone does not include the script.
-
-```sh
-python examples/07_lost_reply.py
-```
-
-`Worker exits before reply` is the expected interruption. The parent restarts the worker automatically. Blind replay leaves two comments. Manual lookup and Dawnray each leave one and notify once about the original ID. At `Outcome unknown`, Dawnray should still show zero notifications.
-
-[Compare service records](docs/experiment.md) · [Run a single operation with just the wheel](docs/execution.md)
-
-![Restarting the worker and recovering the original comment before notifying the reviewer](docs/restart.gif)
-
 ## Choose an entry point
 
-| Application                               | Where to integrate                                                                                           |
-|-------------------------------------------|--------------------------------------------------------------------------------------------------------------|
-| Existing Python tools                     | Give the operation a durable business key with [ToolExecutor](docs/execution.md)                             |
-| Ordered calls in LangGraph                | Use [DawnrayToolNode](integrations/langchain/README.md) with your graph and checkpointer                     |
-| Independent calls in LangChain            | Add [RecoveryMiddleware](integrations/langchain/middleware.md) to `create_agent` to keep parallel scheduling |
-| An agent that needs a full execution loop | Run your model, tools and subtasks with [RuntimeEngine](docs/integration.md)                                 |
+| Application                                             | Interface                                                    | Scheduling                                                                   |
+|---------------------------------------------------------|--------------------------------------------------------------|------------------------------------------------------------------------------|
+| Individual operations in an existing Python application | [`ToolExecutor`](docs/execution.md)                          | The application supplies a stable business key and determines call order     |
+| Ordered calls with known arguments in LangGraph         | [`DawnrayToolNode`](integrations/langchain/README.md)        | The node executes a batch in order using the existing graph and checkpointer |
+| Independent calls in LangChain                          | [`RecoveryMiddleware`](integrations/langchain/middleware.md) | Register the middleware in `create_agent` to retain parallel scheduling      |
+| A full agent loop                                       | [`RuntimeEngine`](docs/integration.md)                       | The engine coordinates model calls, tools and subtasks                       |
 
-A single tool can use different recovery policies for reads and writes.
+Recovery across processes requires a [durable journal](docs/sqlite.md). Applications must allow only one active worker per operation. LangGraph workflows also need a persistent checkpointer.
 
-```python
-from dawnray_runtime.tool_catalog import ToolOperation
+The [graph adapter](integrations/langchain/README.md#operation-identity) isolates receipts by thread by default. Cross-thread recovery requires `identity_mode="business"`, a trusted scope, a stable business key and an authorization callback.
 
-operations = (
-    ToolOperation("read_check", recovery="safe_retry"),
-    ToolOperation("post_summary", recovery="block_unknown"),
-)
-```
+Before the original deadline, an application can [recover a call](docs/execution.md#recover-a-call) using the original identity. After expiry, authorized readers can still retrieve saved receipts. An unresolved write can only be [inspected](docs/execution.md#inspect-an-expired-write). Inspection never resends the request or resumes the workflow.
 
-Keep one active worker per operation. The [graph adapter](integrations/langchain/README.md#operation-identity) scopes receipts to a thread by default. Use `identity_mode="business"` with a trusted scope, a stable key and an authorization callback to hand an operation to another thread. See the [integration guide](docs/integration.md) for permissions, [durable storage](docs/sqlite.md) and reconciliation.
+## Verification and references
 
-If you lose the reply to a write, use the same operation identity to [recover the call](docs/execution.md#recover-a-call) before the deadline. If the outcome is still unknown when the deadline passes, [inspect the pending write](docs/execution.md#inspect-an-expired-write). This read-only check never resends the request or resumes the workflow. For troubleshooting, [view the tool history](docs/sqlite.md#tool-events).
+Run `python examples/07_lost_reply.py` from the source root to verify recovery offline. The [experiment guide](docs/experiment.md) describes the setup and expected results.
 
-[Recover a graph across processes](integrations/langchain/examples/README.md) · [More integrations](community/README.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release process](RELEASING.md)
+[Recovery diagram](docs/recovery.svg) · [Tool history](docs/sqlite.md#tool-events) · [Cross-process recovery in LangGraph](integrations/langchain/examples/README.md) · [Integration examples](community/README.md)
+
+[Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release process](RELEASING.md)

@@ -1,4 +1,4 @@
-"""将有明确业务身份的文本操作注册为 OpenAI Agents SDK 函数工具。"""
+"""把应用选定的一项操作注册为 OpenAI Agents SDK 函数工具，让模型在重新规划时仍能复用同一份文本回执。"""
 
 from collections.abc import Awaitable, Callable
 
@@ -16,9 +16,9 @@ def recovery_tool[T: BaseModel](
     recovery: ToolRecovery = "block_unknown", reconcile: Reconcile | None = None,
     authorize: Authorize | None = None,
 ) -> FunctionTool:
-    """每项业务动作绑定一个工具，模型只能提供公开参数，不能指定执行标识。"""
+    """应用为每项操作绑定一个工具。模型可以填写公开参数，执行标识由应用和执行器确定。"""
     async def invoke(context: ToolContext, raw: str) -> str:
-        """先校验参数。派发异常直接传给调用方，避免将错误文本保存为成功结果。"""
+        """先检查参数，再执行工具。保留执行时抛出的异常，避免把错误信息当成成功回执保存。"""
         arguments = read_json_object(raw)
         params = schema.model_validate(arguments, strict=True, extra="forbid")
         return await executor.execute(

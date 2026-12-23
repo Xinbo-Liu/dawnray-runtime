@@ -1,4 +1,4 @@
-"""用两份虚构季报生成研究摘要，分别恢复读取超时和保存回执丢失。"""
+"""用两份季报生成研究摘要。读取超时可以重读原资料，保存报告后丢失回执则要先核实写入结果。"""
 
 import asyncio
 import json
@@ -17,7 +17,7 @@ STATEMENTS = {
 
 
 def summarize(first: dict[str, int], second: dict[str, int]) -> str:
-    """按同一计量单位计算季度收入增速和毛利率变化，报告保留两期资料标识。"""
+    """使用相同的计量单位计算季度收入增速和毛利率变化，在报告里保留两份资料的标识。"""
     def margin(row: dict[str, int]) -> float:
         """取当季收入为分母。"""
         return (row["revenue"] - row["cost"]) / row["revenue"]
@@ -29,7 +29,7 @@ def summarize(first: dict[str, int], second: dict[str, int]) -> str:
 
 
 async def research(folder: Path, reports: sqlite3.Connection) -> None:
-    """每次恢复重新打开日志。报告存储允许重复写入，独立记录实际保存次数。"""
+    """恢复时重新打开日志。报告服务另行计数，并允许重复写入，以便发现多保存的报告。"""
     reports.execute("CREATE TABLE reports(id INTEGER PRIMARY KEY, ref TEXT, body TEXT)")
     reads: list[tuple[str, str]] = []
 
@@ -41,7 +41,7 @@ async def research(folder: Path, reports: sqlite3.Connection) -> None:
         return json.dumps(STATEMENTS[quarter])
 
     async def run(verify: bool = False) -> str:
-        """宿主以资料版本和报告版本确定操作身份，纯计算可重复执行。"""
+        """由应用按资料和报告的版本确定业务键。同一版本的计算不写入外部服务，可以重复执行。"""
         execute = partial(ToolExecutor(folder / "calls.db").execute, scope="sample/company-a/revision-1")
         rows = []
         for quarter in STATEMENTS:
@@ -51,13 +51,13 @@ async def research(folder: Path, reports: sqlite3.Connection) -> None:
         body = summarize(*rows)
 
         async def publish(ref: str) -> str:
-            """提交成功后丢失回执，调用方不能确定报告是否已保存。"""
+            """报告已经保存，调用方却没有收到编号。此时直接重发可能生成第二份报告。"""
             with reports:
                 reports.execute("INSERT INTO reports(ref, body) VALUES (?, ?)", (ref, body))
             raise ConnectionError("Report committed, reply lost")
 
         async def lookup(ref: str) -> str | None:
-            """仅在执行标识唯一匹配、正文与本期计算一致时确认原编号。"""
+            """按执行标识查找原报告。只有找到唯一记录且正文与本期计算相符，才能确认原编号。"""
             matches = reports.execute("SELECT id, body FROM reports WHERE ref=?", (ref,)).fetchall()
             return str(matches[0][0]) if len(matches) == 1 and matches[0][1] == body else None
 

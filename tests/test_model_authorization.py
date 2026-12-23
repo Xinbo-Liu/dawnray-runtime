@@ -1,4 +1,4 @@
-"""用独立 SQLite 日志实例对照模型登记、实际派发、授权和崩溃恢复。"""
+"""对照 SQLite 中的登记记录和模型实际收到的请求，检查在不同阶段失去权限后能否安全恢复。"""
 
 import asyncio
 import json
@@ -18,7 +18,7 @@ from dawnray_runtime.sqlite import SQLiteJournal
 
 
 class DenyAt(AllowAllAccess):
-    """第一轮按顺序核权，分别在登记前、登记后和模型返回后注入中断。"""
+    """在登记前、登记后和模型返回后分别中断第一轮的权限检查，覆盖请求发出前后的情况。"""
 
     def __init__(self, check_number, error):
         self.remaining = check_number
@@ -31,7 +31,7 @@ class DenyAt(AllowAllAccess):
 
 
 class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
-    """用外部回调记录模型实际调用，独立检查持久化的计数和事件。"""
+    """用独立回调记录模型实际收到的请求，再与日志中的计数和事件比对。"""
 
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
@@ -88,7 +88,7 @@ class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIs(job.status, JobStatus.COMPLETED)
 
     async def test_restart_rejects_a_cleared_inflight_marker(self):
-        """模型已返回但交付被拒。只清除快照里的在途标记不能解锁第二次派发。"""
+        """模型已生成回复，但应用拒绝返回结果。单独清除快照中的请求标记不能让引擎再发一次请求。"""
         path = self.directory / "inflight.db"
         state = RuntimeConfiguration().start("job", "review")
         with self.assertRaises(PermissionError):
@@ -113,7 +113,7 @@ class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT * FROM dawnray_events ORDER BY version").fetchall(), events)
 
     async def test_catalog_denial_after_registration_is_also_before_dispatch(self):
-        """授权服务通过后，读取最新工具范围仍可能拒绝。此时模型还未执行。"""
+        """即使授权检查通过，重新读取可用工具时仍可能被拒绝。此时模型尚未收到请求。"""
         path = self.directory / "catalog.db"
         state = RuntimeConfiguration().start("job", "review")
         denial = PermissionError("tool scope revoked")
@@ -162,7 +162,7 @@ class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.produce.call_count, int(step == 3))
 
     async def test_restart_during_final_generation_or_correction(self):
-        """精简登记后中断。恢复默认记录时仅首次正文生成可重发，修订结果未知时必须暂停。"""
+        """省略请求正文后中断，再用默认设置恢复。首次生成最终正文时可以重发，修订结果未知时仍须暂停。"""
         for correcting in (False, True):
             with self.subTest(correcting=correcting):
                 self.produce.reset_mock()
@@ -194,7 +194,7 @@ class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(resumed.job("job").status, JobStatus.COMPLETED)
 
     async def test_deadline_expires_during_authorization(self):
-        """核权返回拒绝时已到期，不得越过原截止补记事件。"""
+        """权限检查返回拒绝时若任务已到期，就不能再补写这次请求的事件。"""
         state = RuntimeConfiguration().start("job", "review")
         path = self.directory / "expired.db"
         clock = Mock(return_value=state.deadline_unix - 60)
@@ -215,7 +215,7 @@ class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.produce.assert_not_called()
 
     async def test_parent_finishes_while_child_is_waiting_for_authorization(self):
-        """子任务将取消转成迟到的拒绝时，父任务已经持久化的终态不能再更改。"""
+        """即使子任务把取消转成迟到的拒绝，也不能改写父任务已保存的结束状态。"""
         entered, denied = asyncio.Event(), asyncio.Event()
         state = RuntimeConfiguration().start("root", "review")
         child = replace(state.job("root"), job_ref="child", parent_ref="root",
@@ -252,7 +252,7 @@ class ModelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, [("model_started",)])
 
     async def test_uncertain_commit_requires_reload(self):
-        """确认丢失时分辨实际未写入和已写入两种情况，不能在内存中假设成功。"""
+        """丢失确认时，数据库可能已写入，也可能没有。两种情况都必须重读，不能只依据内存判断。"""
         class InterruptedJournal(SQLiteJournal):
             async def save(self, snapshot, event, *, expected=None):
                 if event.kind != "model_failed":

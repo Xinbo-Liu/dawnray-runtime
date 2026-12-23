@@ -2,14 +2,14 @@
 
 [Source](../examples/07_lost_reply.py) · [30-second replay](restart.gif) · [简体中文](#评论已发出但回执丢失)
 
-Does a restarted worker post a second comment? Run the experiment from the repository root in a Python 3.12+ virtual environment. Only the local simulation receives comments and notifications.
+Does a restarted worker post a second comment? Run the experiment from the root of a matching checkout or extracted source distribution in a Python 3.12+ virtual environment. The wheel alone omits the script. The experiment uses temporary local files and requires neither model credentials nor access to GitHub.
 
 ```sh
 python -m pip install .
 python examples/07_lost_reply.py
 ```
 
-Each case runs against a fresh SQLite file that accepts duplicate writes. The first worker commits a comment and calls `os._exit(42)` before sending the result back to the caller. The parent checks the service for one comment and zero notifications, then starts a new worker. The service and the runtime journal use separate files.
+`Worker exits before reply` marks the expected interruption. Each case runs against a fresh SQLite file that accepts duplicate writes. The first worker commits a comment and calls `os._exit(42)` before sending the result back to the caller. The parent checks the service for one comment and zero notifications, then starts a new worker. The service and the runtime journal use separate files. When Dawnray reports `Outcome unknown`, the notification count should still be zero.
 
 | Recovery      | Comments | Notifications | Comment referenced |
 |---------------|---------:|--------------:|--------------------|
@@ -27,9 +27,9 @@ The [workflow tests](../tests/test_workflow_recovery.py) also interrupt ticket c
 
 ## 评论已发出但回执丢失
 
-使用 Python 3.12 或更高版本创建虚拟环境，在仓库根目录运行上方两条命令。实验使用本地模拟服务，无需模型密钥，也不会访问 GitHub。
+在 Python 3.12 或更高版本的虚拟环境中，从仓库根目录或解压后的源码包根目录运行上面两条命令。单独安装的 wheel 不含实验脚本。实验只读写本地临时文件，无需模型密钥，也不会访问 GitHub。
 
-每组使用新的 SQLite 文件，服务允许重复写入，运行时日志与服务数据分开存储。首个进程在提交评论后、返回结果前调用 `os._exit(42)`。父进程先确认有一条评论且没有通知，再启动接手进程。
+看到 `Worker exits before reply` 时，首个工作进程已提交评论，随即调用 `os._exit(42)` 退出，没能把评论编号返回给调用方。父进程先确认服务里有一条评论、零条通知，再自动启动新进程。三组实验各用一份新建的 SQLite 数据库。模拟服务允许重复写入，服务数据和运行时日志分别保存在不同的文件里。
 
 | 恢复方式 | 评论数 | 通知数 | 通知引用的评论 |
 |----------|-------:|-------:|----------------|
@@ -37,10 +37,12 @@ The [workflow tests](../tests/test_workflow_recovery.py) also interrupt ticket c
 | 手工核实 |      1 |      1 | #1             |
 | Dawnray  |      1 |      1 | #1             |
 
-手工方案在发送前保存稳定的业务标识，重新启动时按标识回查。Dawnray 保存执行标识，重启后先抛出 `ToolOutcomeUnknown`。调用方确认通知数仍为零，再通过 `reconcile` 回查。两种方案均要求仅有一条匹配记录且正文相符。没有匹配记录或结果存在歧义时，后续通知仍需等待。
+三组最终都发出了一条通知。区别在于，直接重发新增了第二条评论，通知也指向了新编号。手工恢复时，应用在发送请求前保存业务标识，重启后用它查找原评论。使用 Dawnray 时，运行时会保存执行标识。重启后首次尝试恢复会触发 `ToolOutcomeUnknown`。此时输出 `Outcome unknown`，通知数应当仍为零。
 
-以上结果只覆盖模拟服务中评论写入后的中断，无法推断其他框架的性能或真实 GitHub 服务的行为。外部服务缺少可靠查询和去重能力时，可能需要人工核实。实际应用中的通知操作也应单独配置恢复策略。
+随后，应用通过 `reconcile` 查询评论服务。手工恢复和 Dawnray 都要求只有一条评论与标识匹配，而且正文一致。查不到评论或存在多条候选记录时，两种方式都会暂缓通知。可对照[进程重启演示](restart.gif)查看执行顺序。
+
+这些数字只反映本地模拟服务在评论写入后发生中断的情况，不能用来推断框架性能或 GitHub 的实际行为。若外部服务无法可靠地查询原请求或去重，可能需要人工核实。通知本身也可能在发送后丢失回执，因此在实际应用中应为它单独配置恢复策略。
 
 ### 验证每一步写入
 
-从源码根目录运行 `python -m unittest discover -s tests -p test_workflow_recovery.py`。[工作流测试](../tests/test_workflow_recovery.py)分别在创建工单、发布评论、发送通知、提交任务和交付结果后中断进程。手工恢复和 Dawnray 使用相同的服务，每一步都有独立身份。找回受理编号时任务可能仍在处理，须等原任务完成才能交付。
+从源码根目录运行 `python -m unittest discover -s tests -p test_workflow_recovery.py`。[工作流测试](../tests/test_workflow_recovery.py)会依次模拟在创建工单、发布评论、发送通知、提交任务和交付结果后退出进程。手工恢复和 Dawnray 都使用同一个服务，为每一步分配独立的标识。尤其要注意，找回受理编号时，服务可能还在处理任务。只有原任务完成后，才能交付结果。

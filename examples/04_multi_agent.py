@@ -1,4 +1,4 @@
-"""父任务委派两个测试套件的统计工作，再汇总各分片通过的测试数。"""
+"""将两个测试套件分别交给子任务统计。父任务等两份结果都返回后，再汇总通过的测试数。"""
 
 import asyncio
 import json
@@ -12,7 +12,7 @@ from dawnray_runtime.state import RuntimeLimits
 
 
 def respond(request: ModelRequest) -> ModelTurn:
-    """子任务读取各自的测试分片，父任务按委派返回的任务编号等待所有结果。"""
+    """子任务只读取自己的测试分片。父任务用委派时取得的编号等待对应的统计结果。"""
     if request.trace_id != "root":
         report = json.loads(request.messages[0].content_text)
         passed = sum(report["shards"])
@@ -39,7 +39,7 @@ def respond(request: ModelRequest) -> ModelTurn:
 
 
 if __name__ == "__main__":
-    # 父任务请求委派、等待、作答共三轮，每个子任务作答一轮。
+    # 父任务用三轮完成委派、等待和作答，两个子任务各用一轮。统计模型调用次数时三者都要计入。
     count = len(TEST_SUITES)
     budget = RuntimeLimits(model_calls=3 + count, tool_calls=2 * count, delegations=count, delegation_depth=1)
     asyncio.run(run_demo("Summarize the test suites for this pull request.", respond, LocalTools(), budget))

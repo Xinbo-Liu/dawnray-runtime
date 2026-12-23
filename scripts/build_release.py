@@ -15,7 +15,7 @@ _ADAPTER = Path("integrations/langchain")
 
 
 def release_channel(version: str, tag: str, *, public: bool) -> str:
-    """用项目版本决定发布阶段。标签非空时必须完全匹配，公开构建只接受 Beta 和正式版。"""
+    """根据项目版本判断发布阶段。若提供标签，标签必须与版本完全匹配。公开构建仅接受 Beta 版和正式版。"""
     if tag and tag != "v" + version:
         raise ValueError("tag must match the version in pyproject.toml")
     number = r"(?:0|[1-9][0-9]*)"
@@ -29,7 +29,7 @@ def release_channel(version: str, tag: str, *, public: bool) -> str:
 
 
 def check_release_metadata(root: Path, channel: str) -> None:
-    """核对发行分类和发布流程实际提取的第一节变更记录。"""
+    """发布流程会把变更记录的第一节用作发布说明，因此要同时核对该节标题和软件包的发行分类。"""
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     status = {"Alpha": "3 - Alpha", "Beta": "4 - Beta", "Stable": "5 - Production/Stable"}[channel]
     classifiers = [c for c in project["classifiers"] if c.startswith("Development Status :: ")]
@@ -43,7 +43,7 @@ def check_release_metadata(root: Path, channel: str) -> None:
 
 
 def check_adapter_version(root: Path, version: str) -> None:
-    """候选源树中的两个发行包及适配包的精确依赖必须指向同一版本。"""
+    """确保核心包、适配器和适配器声明的核心包依赖都指向本次构建的同一版本。"""
     config = root / _ADAPTER / "pyproject.toml"
     adapter = tomllib.loads(config.read_text(encoding="utf-8"))["project"]
     pins = [d for d in adapter["dependencies"] if re.match(r"(?i)^dawnray[-_.]+runtime(?![\w.-])", d.strip())]
@@ -53,7 +53,7 @@ def check_adapter_version(root: Path, version: str) -> None:
 
 
 def project_links(repository: str, name: str, version: str) -> str:
-    """公开包在打标签前构建，文档链接按包版本固定到对应标签。私有构建省略项目地址。"""
+    """公开包在创建标签前构建。按版本生成文档链接，发布时就无需重新打包。私有构建省略项目地址。"""
     if not repository:
         return ""
     owner, _, slug = repository.partition("/")
@@ -68,7 +68,7 @@ def project_links(repository: str, name: str, version: str) -> str:
 
 
 def build_packages(checkout: Path, dist: Path, *, isolated: bool, source: Path | None = None) -> None:
-    """从同一提交导出的目录构建，独立校验清单可并列作为 GitHub 附件。"""
+    """从同一提交导出的源码构建两个包。各自的校验清单名称不同，可以放在同一发布页。"""
     dist.mkdir(exist_ok=True)
     if any(dist.iterdir()):
         raise ValueError(f"build output must be empty: {dist.name}")
@@ -88,7 +88,7 @@ def build_packages(checkout: Path, dist: Path, *, isolated: bool, source: Path |
 
 
 def main() -> None:
-    """按版本核对标签，构建时只修改导出副本。"""
+    """根据项目版本核对标签。构建时只改动导出的副本，保留原始工作目录。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", default="", help="Confirmed public OWNER/REPOSITORY")
     parser.add_argument("--tag", default="", help="Require this tag to match the package version")
@@ -109,10 +109,11 @@ def main() -> None:
     dist = root / "dist"
     prefix = f"{name}-{version}"
     with TemporaryDirectory() as directory:
-        # 在临时目录核对同一份无历史源码，检查失败时不留下可被误用的发行文件。
+        # 只核对版本时，导出检查所需的元数据即可。
+        paths = ["pyproject.toml", "CHANGELOG.md", (_ADAPTER / "pyproject.toml").as_posix()] if args.check_only else []
         archive_path = Path(directory) / f"{prefix}-source.zip"
         subprocess.run([*git, "archive", "--format=zip", f"--prefix={prefix}/",
-                        f"--output={archive_path}", tree], cwd=root, check=True)
+                        f"--output={archive_path}", tree, "--", *paths], cwd=root, check=True)
         with zipfile.ZipFile(archive_path) as archive:
             archive.extractall(directory)
         checkout = Path(directory) / prefix

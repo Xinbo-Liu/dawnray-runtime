@@ -23,10 +23,12 @@ For the [LangChain community](https://www.langchain.com/join-community), use the
 
 ## 中文实验导读
 
-请在独立的虚拟环境里，从仓库根目录执行各篇文章中的命令。使用发行包时，请选择同一[发布页](https://github.com/Xinbo-Liu/dawnray-runtime/releases)的完整源码压缩包，解压后从项目根目录运行配套脚本和测试。安装方式见[安装说明](../README.zh-CN.md#安装)。
+请先参照[安装说明](../README.zh-CN.md#安装)创建独立的虚拟环境，再从仓库根目录运行各篇文章中的命令。使用发行包时，请从同一[发布页](https://github.com/Xinbo-Liu/dawnray-runtime/releases)下载完整的源码压缩包，解压后从项目根目录运行配套脚本和测试。
 
-可以从[进程退出对照实验](worker-exit.md)开始，接着看[检查点与幂等键](retries-and-checkpoints.md)、[业务身份](operation-identity.md)和[原图接入](existing-graph.md)。另有 [MCP](../integrations/mcp/README.md)、[OpenAI Agents SDK](../integrations/openai/README.md)、[CrewAI](../integrations/crewai/README.md) 及[本地 Qwen](../integrations/qwen/README.md) 的接入示例。行业案例包括[研究报告](../docs/research.md)和[支付超时](payment-timeout.md)。
+建议从[进程退出实验](worker-exit.md)开始。观察三种恢复方式在服务中留下的记录，再看[检查点和幂等键各自解决什么问题](retries-and-checkpoints.md)。如果模型重试时换了调用编号，可以继续了解[如何识别同一项业务操作](operation-identity.md)，以及[怎样在现有图中接入恢复机制](existing-graph.md)。
 
-> 评论已经写入，工作进程却在收到编号前退出。重新启动后，直接重发会产生两条评论。手工回查与 Dawnray 都找到了原评论。三组实验使用允许重复写入的本地服务，实际记录了什么时候可以通知审查人。
+按框架查找示例，可参阅 [MCP](../integrations/mcp/README.md)、[OpenAI Agents SDK](../integrations/openai/README.md)、[CrewAI](../integrations/crewai/README.md) 和[本地 Qwen](../integrations/qwen/README.md)。[季度研究报告](../docs/research.md)与[支付超时](payment-timeout.md)展示了同样的判断方法在其他业务中的用法。
 
-录制演示时保留故障前后两组外部计数。第一个画面展示评论已经写入，第二个画面展示恢复时暂停通知，最后显示回查到的评论编号和通知次数。在掘金、知乎或 V2EX 写复现说明时附上公开版本和运行命令。视频可使用同一实验的回放与字幕，避免使用第三方业务数据。
+> 评论已写入，工作进程却在收到编号前退出。重启后直接重发，会多出一条评论。手工查询和 Dawnray 都找回了原评论。三组实验使用同一个允许重复写入的本地服务，可以从服务记录中看出每组何时发出了通知。
+
+录制演示时，请保留故障前后服务端的计数。先展示评论已经写入，再展示恢复期间通知仍在等待，最后显示查到的评论编号和通知次数。在掘金、知乎或 V2EX 介绍实验时，请附上公开版本号和运行命令。视频可以使用同一实验的回放和字幕，避免使用第三方业务数据。

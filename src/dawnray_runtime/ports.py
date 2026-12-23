@@ -1,4 +1,4 @@
-"""模型适配器接口，涵盖请求容量预检与模型轮次生成。"""
+"""模型适配器先检查提供方能否接收请求，再负责生成回复。这样，预检失败不会用掉一次模型调用。"""
 
 from typing import Protocol
 
@@ -6,13 +6,14 @@ from dawnray_runtime.native_model import ModelRequest, ModelTurn
 
 
 class ModelPort(Protocol):
-    """每次调用返回完整的模型轮次，引擎根据其中的工具请求安排派发。"""
+    """每次返回完整的助手消息。引擎据此安排工具调用，适配器无需自行执行工具。"""
 
     async def generate_turn(self, request: ModelRequest) -> ModelTurn:
-        """生成一次模型响应。确认未派发时抛出 ModelNotDispatched，已派发但结果未知时抛出 ModelUnavailable。
+        """生成一轮回复。确认请求未发出时抛出 ModelNotDispatched，已发出却无法确认结果时
+        抛出 ModelUnavailable。引擎据此判断能否重试，并负责执行工具。
 
-        结构化正文不符合请求的 Schema 时抛出 ModelResponseInvalid。引擎负责重试和工具派发。
+        生成的结构化正文不符合请求指定的 Schema 时，抛出 ModelResponseInvalid。
         """
 
     def validate_request(self, request: ModelRequest) -> None:
-        """检查提供方的容量限制，不消耗调用额度。实测超限时可通过 ModelInputTooLarge 返回容量信息。"""
+        """预检不计入调用次数。若实测输入超限，可通过 ModelInputTooLarge 提供容量数据，帮助引擎压缩请求。"""

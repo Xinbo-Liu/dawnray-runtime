@@ -63,17 +63,23 @@ Only a root with neither a snapshot nor events returns `None`. A failed load rai
 
 Each save checks the previous commit in the write transaction. A duplicate initial insert or existing events for a new root raise `RuntimeExecutionInterrupted` with `journal_stale_writer`. Subsequent saves require the last confirmed commit number, exact snapshot text, event and digest. Even a formatting change after a load causes the same conflict and rolls back the write.
 
-**Run only one worker per root.** These checks protect committed progress. Two live workers could still contact the same external service. Stop the old worker before handing off. A cancelled save can still commit in a background thread. Wait for pending writes to settle, then load from a new instance before deciding what to do next.
+**Run only one worker per root.** Version checks protect committed progress, but two workers could both send a request before either commits. Cancelling a save stops the wait. Its background transaction can still commit.
 
-`load`, `read_tool_history` and `inspect_expired` retry busy reads, including temporary contention during WAL recovery. The lock timeout and any remaining execution budget both limit the wait. On timeout or cancellation, the journal stops retrying, waits for the active read to close its connection and discards late results. The inspection APIs open an existing database in read-only mode and never obtain a write position. For recovery, load a fresh journal instance to obtain the version needed for the next write.
+Before transferring ownership, confirm that the old worker has stopped and all pending writes have finished. A successful read or a fixed delay cannot establish this. If you cannot confirm completion in the same process, defer the handoff. Once you have write access, create a new `SQLiteJournal` and call `load` with the original root ID. For [a single operation](execution.md#recover-a-call), `ToolExecutor` reloads the journal when you reuse the original identity.
+
+`load`, `read_tool_history` and `inspect_expired` retry busy reads, including temporary contention during WAL recovery. The earlier of the lock timeout and the execution deadline limits the wait. The journal checks before submitting each read to a thread, including retries. On timeout or cancellation, it stops retrying, waits for any submitted read to release its connection and discards late results. The inspection APIs open an existing database in read-only mode and never obtain a write position. For recovery, load a fresh journal instance to obtain the version needed for the next write.
 
 ### Tool events
 
-A tool event and its snapshot share one commit. Custom journals must preserve the private `payload_json` array. It contains the tag `dawnray.tool.v1`, attempt metadata and the original JSON object. The third element holds the call at registration, the original domain receipt when one exists, or an empty object. Receipt fields cannot override the metadata. The public history projection omits both the payload and the host's business key.
+To investigate a lost reply, follow one `execution_ref` across attempts. Each tool event and its snapshot share one commit.
 
-`execution_ref` stays stable across retries. Each `tool_started` consumes budget and gets a new `attempt_ref`. Registration alone does not prove dispatch. A pre-registration rejection has no new attempt ID. A handler can return a business rejection at `tool_completed` — check `rejected`. External confirmation uses `tool_reconciled`. The `absent_through` count covers only attempts known to have had no effect.
+1. **Registration.** Each `tool_started` consumes budget and assigns a new `attempt_ref`. A rejection before registration creates no new attempt. A registered request may never have reached the handler.
+2. **Service outcome.** Look up the stable execution reference at the provider. A tool-related `job_blocked` records uncertainty. Only attempts through `absent_through` are confirmed to have had no effect. A later attempt still needs its own evidence.
+3. **Receipt.** A handler result produces `tool_completed`. Check `rejected` for a business rejection. A receipt confirmed through lookup produces `tool_reconciled`. Use the latest snapshot for recovery and [read-only inspection](execution.md#inspect-an-expired-write) after expiry.
 
-Use `dawnray_runtime.inspection.read_tool_history` with an authorized `NativeTarget(root_ref=..., job_ref=...)` or an `OperationTarget` from `dawnray_runtime.identity`. Supply the file, `target`, async `authorize` and `timeout_seconds`. Access is checked before each read and again before delivery. If cancellation is still pending when the callback returns, the query stops without delivering a page.
+Custom journals must preserve the private `payload_json` array. It contains the tag `dawnray.tool.v1`, attempt metadata and the original JSON object. The third element holds the call at registration, the original domain receipt when one exists, or an empty object. Receipt fields cannot override the metadata. The public history projection omits both the payload and the host's business key.
+
+Use `dawnray_runtime.inspection.read_tool_history` with an authorized `NativeTarget(root_ref=..., job_ref=...)` or an `OperationTarget` from `dawnray_runtime.identity`. Supply the file, `target`, async `authorize` and `timeout_seconds`. Access is checked before each read and again before delivery. If you cancel the query, it stops before the next read and discards any page that arrives late, even if the callback returns normally.
 
 Each page scans up to `limit` root commits (1–1000, default 50) through the first page's upper version. Pass `next_cursor` as `cursor` until it is `None`, even for empty pages. A cursor outside the original target or version range raises `history_cursor_invalid`.
 
@@ -87,41 +93,51 @@ Protect the file and its directory. The digest detects accidental corruption. An
 
 ## 单机持久化
 
-将上方两段代码放在同一文件中即可离线验证。第二次调用沿用数据库路径和根任务标识，重新打开日志并取回原答案，两次合计只调用一次模型。示例结束后临时数据库会自动清理，实际接入时应使用持久路径。
+把上面两段代码放进同一个文件即可离线验证。第二次调用重新打开同一个数据库，按原根任务标识找到上次的答案。两次调用合计只请求了一次模型。示例结束时会自动删除临时数据库，实际接入时请把文件放在能长期保留的本地目录中。
 
-一个本地数据库可以保存多个任务，每次运行使用独立的 `SQLiteJournal` 实例。上例在启动时调用一次 `load`，仅在任务不存在时创建并保存初始快照。恢复任务要沿用原根标识、数据库文件和 Dawnray 版本。新任务也可以直接调用 `save`。每次保存将最新快照和一条事件放在同一事务中，操作结束后关闭连接。
+同一个数据库可以保存多个任务。每次运行都创建独立的 `SQLiteJournal` 实例。示例启动时先调用一次 `load`，只有任务不存在时才保存初始快照。若已确定是新任务，也可以直接调用 `save`。恢复旧任务时，请沿用原根任务标识、数据库文件和 Dawnray 版本。
+
+每次保存时，日志把最新快照和一条事件写入同一个事务。这样，新进程既能读到当前进度，也能核实是哪一次操作推进了任务。操作结束后，日志会关闭连接。
 
 ### 读取失败和写入冲突
 
-每次提交都会把 SHA-256 摘要写入 `dawnray_events.commit_digest`。摘要覆盖提交序号（`version`）、事件各字段和包含根标识的规范化 v1 快照。每个任务须保留最新快照及其对应事件，更早的事件可以归档。
+仅凭一份格式正确的快照，无法判断它是否对应最近一次提交。因此，每次提交都会把 SHA-256 摘要写入 `dawnray_events.commit_digest`。摘要覆盖提交序号（`version`）、事件各字段和按统一方式编码的 v1 快照，其中包括根任务标识。每个任务都要保留最新快照及其对应事件，更早的事件可以归档。
 
-`load` 在同一事务中读取快照和最新事件，核对提交序号和摘要后才返回状态。即使快照仍符合 v1 格式，改动模型在途标记或尝试次数也会使校验失败。外层 JSON 的排版和字段顺序不影响解码后的内容。
+`load` 在同一事务中读取快照和最新事件，核对提交序号和摘要后才返回状态。即使快照仍符合 v1 格式，改动 `model_inflight`（表示模型请求尚无结果）或尝试次数也会导致校验失败。只调整外层 JSON 的排版或字段顺序，不会改变解码后的内容。
 
-只有根任务既无快照也无事件时，`load` 才返回 `None`。读取失败会抛出 `RuntimeExecutionInterrupted`，请保留记录并停止接管。
+只有根任务既无快照也无事件时，`load` 才返回 `None`。若抛出 `RuntimeExecutionInterrupted`，请保留记录并停止恢复。若将读取失败当成记录不存在，可能会重复执行原任务。
 
 - `journal_snapshot_unsupported` 表示缺少格式版本或版本不受支持，详见[快照格式与升级](integration.zh-CN.md#快照格式与升级)。
-- `journal_read_failed` 表示数据损坏、记录不一致、摘要缺失或不匹配，或数据库读取失败。缺少摘要的日志留给写入它的原版本处理，不能根据现有内容补算摘要。
+- `journal_read_failed` 表示数据损坏、记录不一致、摘要缺失或不匹配，也可能是数据库本身读取失败。缺少摘要的日志由原版本处理。根据现有内容补算摘要，无法验证数据在此前是否已被改动。
 
-每次保存都在写事务内核对上次提交。重复插入或首次保存时已有历史事件，会触发 `RuntimeExecutionInterrupted`，原因为 `journal_stale_writer`。续写时，提交序号、快照原文、最新事件和摘要都须与上次确认的记录一致。即使读取后只改变了排版，也会触发冲突并回滚写入。
+保存时还要确认，自上次读取以来没有其他写入。日志会在写事务中核对提交序号、快照原文、最新事件和摘要。即使只改过快照的排版，原文也已不同，这次更新就会回滚。重复创建任务、首次保存时已有历史事件或续写时发现冲突，都会触发 `RuntimeExecutionInterrupted`，原因是 `journal_stale_writer`。
 
-**同一根任务只允许一个执行者。** 上述检查能保护已提交的进度，两个执行者仍可能各自发出外部请求。接管前先停止原执行者。取消保存时，后台线程仍可能完成提交。等待写入结束后，用新实例重读进度再决定如何恢复。
+**同一根任务在同一时间只能由一个执行者处理。** 版本检查能防止旧状态覆盖新进度，但两个执行者可能在提交前就各自向服务发出请求。取消保存时，应用停止等待，后台事务仍可能提交。
 
-`load`、`read_tool_history` 和 `inspect_expired` 在数据库忙碌时重试读取，包括 WAL 恢复期间的短暂占锁。等待受锁超时和剩余执行预算共同约束。超时或取消后，日志停止重试，等正在读取的连接关闭后再返回，并丢弃迟到的结果。两个查询接口只读打开已有数据库，不取得续写权。需要恢复执行时，用新的日志实例加载续写所需的版本。
+交接写入权前，须确认原执行者已经退出，后台写入也已结束。等待一段时间或成功读取一次日志，都无法证明写入已经结束。同一进程内如果无法确认，请暂缓交接。取得写入权后，用新的 `SQLiteJournal` 实例按原根任务标识调用 `load`。对于[单项操作](execution.md#恢复调用)，沿用原身份调用 `ToolExecutor.execute`，执行器会重新读取日志。
+
+数据库忙碌时，`load`、`read_tool_history` 和 `inspect_expired` 都会重试读取，包括 SQLite 恢复 WAL 时短暂持锁的情况。锁等待时间和任务剩余时间以先到者为准。每次把读取交给线程前，日志都会复查执行期限和取消状态，重试时也一样。超时或取消后，日志停止重试，等已提交给线程的读取释放连接，并丢弃迟到的结果。
+
+后两个查询接口只以只读方式打开已有数据库。查询结果不能用于直接续写。要恢复执行，请用新的日志实例加载任务，取得续写需要比对的版本。
 
 ### 工具事件
 
-工具事件和快照在同一次提交中保存。自定义日志须完整保留私有 `payload_json` 数组。三项依次为标记 `dawnray.tool.v1`、尝试信息和原 JSON 对象。第三项在登记时保存调用，有领域回执时原样保存回执，其余情况为空对象。回执字段不能覆盖执行身份。历史查询结果会省略原始载荷和单操作的业务键。
+如果服务已经完成写入，调用方却没有收到回执，可以用同一个 `execution_ref` 找出历次尝试。每条工具事件都和当时的快照一起提交。按下面的顺序排查，能区分引擎做过什么和服务实际完成了什么。
 
-重试沿用 `execution_ref`。每次 `tool_started` 都会扣除额度并生成新的 `attempt_ref`。登记无法证明已经派发，登记前拒绝也不会产生新的尝试标识。处理器返回的 `tool_completed` 可能包含业务拒绝，须检查 `rejected`。外部回查确认对应 `tool_reconciled`。`absent_through` 只覆盖已确认未生效的尝试。
+1. **引擎尝试过几次？** 每条 `tool_started` 都会占用一次调用机会，生成新的 `attempt_ref`。登记前就被拒绝的调用不会产生新尝试。已经登记也不一定执行过处理器。
+2. **服务实际写入了吗？** 用 `execution_ref` 向服务查询。关联工具的 `job_blocked` 表示结果仍待核实。`absent_through` 记录截至哪次尝试已确认没有生效，之后的尝试仍需另查。
+3. **日志里有回执吗？** 处理器正常返回时记录 `tool_completed`，还要看 `rejected` 才知道业务是否拒绝了请求。事后查到原回执时记录 `tool_reconciled`。恢复仍以最新快照为准，过期后改用[只读核实](execution.md#核实过期写入)。
 
-使用 `dawnray_runtime.inspection.read_tool_history`，按任务传入 `NativeTarget(root_ref=..., job_ref=...)`，或用 `dawnray_runtime.identity.OperationTarget` 指定单项操作。调用时提供文件路径、`target`、异步 `authorize` 和 `timeout_seconds`。每次读取前和交付前均须核权。回调返回时若仍有未撤销的取消请求，查询会停止，不返回该页。
+如果自行实现日志，请完整保留内部字段 `payload_json` 中的三项数组。第一项是标记 `dawnray.tool.v1`，第二项保存尝试信息，第三项保存原始 JSON 对象。登记时第三项是调用内容，有业务回执时是原始回执，其余情况为空对象。分开保存可以防止回执中的同名字段覆盖执行标识。历史查询不会返回原始内容或单项操作的业务键。
 
-每页按根任务扫描 `limit` 次提交（1 至 1000，默认 50），上界固定在首屏版本。即使本页没有工具事件，也要将 `next_cursor` 作为 `cursor` 继续读取，直到它为 `None`。游标与目标不符或版本越界时报告 `history_cursor_invalid`。
+调用 `dawnray_runtime.inspection.read_tool_history` 时，传入文件路径、`target`、异步回调 `authorize` 和 `timeout_seconds`。查询任务时用 `NativeTarget(root_ref=..., job_ref=...)` 指定目标，查询单项操作时用 `dawnray_runtime.identity.OperationTarget`。接口在读取前和返回每页记录前都会检查权限。取消查询后，即使回调正常返回，接口也会停止后续读取并丢弃迟到的结果。
 
-结果仅包含目标任务的工具事件。其他任务、应用自定义事件和非工具阻塞仍占用分页窗口。根提交有缺口时 `has_gap` 为真。旧对象载荷缺少执行身份时 `attempt` 为 `None`。
+**空页不代表读完了。** `limit` 限定每页扫描多少次根任务提交，取值 1 至 1000，默认 50。第一页确定本次查询的版本上限。即使某页没有工具事件，也请把 `next_cursor` 作为下一次查询的 `cursor`，直到它为 `None`。游标指向其他目标或版本越界时，接口会报告 `history_cursor_invalid`。
 
-扫描到的每一行都须归属于当前快照中的任务。任务标识无效、调用编号缺失、载荷格式损坏、登记字段不全或尝试信息矛盾时，读取会报告 `journal_read_failed`。单操作的回执事件须与快照中保存的身份、计数和拒绝状态一致。派发前的准入拒绝不能证明早先的未决尝试未生效。
+同一任务树中其他任务的事件、应用自定义事件和与工具无关的阻塞都会占用扫描范围。返回结果只包含目标任务的工具事件。根任务的提交序号有缺口时，`has_gap` 为真。旧记录若使用了不含执行标识的对象格式，`attempt` 为 `None`。
 
-早期快照没有保留，无法逐条复算历史摘要。页内序号连续也无法证明全部历史字段完好。历史信息不能作为重试依据。
+每条扫描到的记录都必须能对应到当前快照中的任务。任务标识无效、调用编号缺失、数据格式损坏、登记字段不全或尝试信息相互矛盾时，读取会报告 `journal_read_failed`。单项操作的回执事件还须与快照中的标识、计数和拒绝状态一致。某次尝试在执行前被拒绝，不能说明更早的请求也未生效。
 
-请使用已有的本地目录，限制数据库文件和目录的访问权限。摘要可以发现意外损坏，拥有写权限的人仍能同时替换数据和摘要。快照和事件可能包含私有消息、工具参数和结果。请根据业务需要确定事件保留期限。
+日志只保留最新快照，所以无法逐条重算历史摘要。即使页内序号连续，也无法据此保证所有历史字段都完好。请用历史记录定位问题，不要仅凭它决定重试。
+
+请限制已有本地目录及数据库文件的访问权限。摘要可以帮助发现意外损坏，但拥有写权限的人可以同时替换数据和摘要。快照和事件可能包含私有消息、工具参数和结果，请根据业务需要决定事件的保留期限。

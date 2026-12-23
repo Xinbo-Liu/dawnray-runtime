@@ -1,4 +1,4 @@
-"""本地 Qwen 生成一次只读工具计划，两个独立执行器从同一 SQLite 文件取得回执。"""
+"""让本地 Qwen 规划一次只读调用。两个执行器先后打开同一个 SQLite 文件，检查第二次能否复用原回执。"""
 
 import argparse
 import asyncio
@@ -25,7 +25,7 @@ TOOL = {
 
 
 def generate(directory: Path, check: str) -> str:
-    """从本地 safetensors 加载模型，贪心解码，仅返回本次生成的内容。"""
+    """从本地 safetensors 文件加载模型。使用贪心解码，只返回本次生成的内容。"""
     path = directory.resolve(strict=True)
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(
@@ -45,7 +45,7 @@ def generate(directory: Path, check: str) -> str:
 
 
 def validate(reply: str, check: str) -> tuple[str, dict[str, object]]:
-    """只接收一条完整调用，拒绝计划外的工具、参数、重复键和附加正文。"""
+    """只接受与原请求一致的一条完整调用。遇到其他工具、额外参数、重复键或附加正文就拒绝执行。"""
     match = re.fullmatch(r"\s*<tool_call>(.*?)</tool_call>\s*", reply, re.DOTALL)
     if not match:
         raise ValueError("Expected one tool call")
@@ -58,7 +58,7 @@ def validate(reply: str, check: str) -> tuple[str, dict[str, object]]:
 
 
 async def demo(path: Path, name: str, arguments: dict[str, object]) -> None:
-    """模拟宿主重新交付同一次读取，核对实际执行次数和两次返回值。"""
+    """模拟应用再次提交同一项读取请求。对照两次返回值和工具实际执行的次数，检查是否复用了结果。"""
     calls = []
     check = str(arguments["check"])
 
@@ -68,7 +68,7 @@ async def demo(path: Path, name: str, arguments: dict[str, object]) -> None:
         return CHECKS[check]
 
     async def run() -> str:
-        """由应用提供业务身份，模型无权指定执行标识或恢复策略。"""
+        """由应用决定业务键和恢复策略，模型只能选择获准的工具及参数。"""
         return await ToolExecutor(path).execute(
             scope="local-ci", key=f"pr-42/{check}", tool=name, arguments=arguments,
             invoke=read, recovery="safe_retry",

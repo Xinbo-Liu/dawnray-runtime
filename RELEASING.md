@@ -45,7 +45,7 @@ The default build omits project URLs. For a Beta or stable build, `--repository 
 
 ## Verify a candidate
 
-The verifier checks the digests and compares the source ZIP with the checkout and, when Git is available, the committed tree. It checks the source distribution against the ZIP and the wheel against the package sources and license.
+Each output directory must contain exactly its checksum manifest and the expected archives. The verifier rejects missing or extra files, checks every digest and compares the source ZIP with the checkout and, in Git, the committed tree. It checks the source distribution against the ZIP and the wheel against the package sources and license.
 
 Before installation, it compares the summary, Python requirement and other package metadata in both distributions with `pyproject.toml`. It reads the project description from the file named by `project.readme` and compares it with both `METADATA` and `PKG-INFO`. Windows and Unix line endings are equivalent. The public project links must agree across the two distributions.
 
@@ -67,26 +67,30 @@ Set the public repository's `PUBLIC_REPOSITORY` Actions variable to its full `OW
 
 ## Publish the verified files
 
-A push to `main` builds both packages once and uploads one `release-candidate` artifact. Linux, Windows and macOS (ARM64) check the same artifact. Pull requests run the same checks, but their artifacts cannot be published.
+A push to `main` builds both packages once. Linux, Windows and macOS (ARM64) check the same artifact. The configured public repository produces `release-candidate`. Builds without public links produce `verification-only` and remain ineligible for publication even if the repository settings change later. Pull requests run the same checks and cannot supply release files.
 
 1. Wait for **Verify runtime** to succeed on the public `main` commit. Review the seven files in `dist/` and `adapter/`, including both checksum manifests. Confirm the version, package links and first changelog entry.
 2. Tag that exact commit `v<VERSION>` and push the protected tag. Pushing a tag starts no additional build.
 3. Run **Verify runtime** manually on that tag. Repeat the tag in `publish_tag` to request a GitHub release. Leave both upload options off for GitHub alone. For both PyPI packages, enable `publish_pypi` and `publish_langchain` in the same run.
-4. Use the candidate job summary to check the source commit and artifact before approving `github-release`. The release and each PyPI job download the same artifact by ID and check its manifests. A Beta becomes a prerelease and leaves the latest stable release in place.
+4. Compare the commit, artifact ID and archive digest in the candidate job summary with the reviewed build before approving `github-release`. The release job downloads that artifact by ID, checks both manifests and confirms the tag still points to the reviewed commit. A Beta becomes a prerelease and leaves the latest stable release in place.
 
-For a read-only preview, run the workflow on `main` or the tag with all inputs blank or off. It checks the candidate and its manifests without publishing. Manual runs never rebuild the packages or repeat the platform tests.
+For a read-only preview, run the workflow on `main` or the tag with all inputs blank or off. The candidate job downloads the artifact and checks both manifests. Manual runs never rebuild the packages or repeat the platform tests.
 
-The candidate must come from one successful push to `main` in this workflow and repository at the selected commit. Artifacts are retained for 14 days. If the run or files are missing, ambiguous or expired, publication stops. Inspect the original run and rerun it if necessary. Review any replacement artifact and start a fresh publication request.
+The selected commit must have a single successful `main` push run in this workflow and repository. Selection stops if the run changes during lookup or the artifact is missing, ambiguous, expired or built with a different publication setting. Artifacts are retained for 14 days.
+
+If a runner was unavailable, retry only the affected job. If selection overlapped a rerun, wait for that run to finish and request a new preview. A full rebuild produces a new artifact that requires a fresh review and publication request.
 
 ## Publish to PyPI
 
 Both projects use [Trusted Publishing](https://docs.pypi.org/trusted-publishers/using-a-publisher/). Each trusts `verify.yml` in `Xinbo-Liu/dawnray-runtime` with the `pypi` environment. Restrict deployments to protected version tags and require approval. The workflow obtains short-lived credentials through GitHub OIDC.
 
+After each PyPI approval, the job downloads the same CI artifact by ID and compares all seven filenames and SHA-256 digests with the published GitHub release. A missing or changed asset stops the upload. Each job submits only its own wheel and source distribution.
+
 - `publish_pypi` requests the runtime upload after the GitHub release succeeds. Approve only after comparing the wheel and source distribution with the release checksums.
 - `publish_langchain` also requires `publish_pypi`. Confirm the matching runtime is available on PyPI, then approve the adapter upload.
 - Download both distributions for each package from PyPI and compare SHA-256 digests with the GitHub files. In separate clean environments, install the runtime and the adapter by exact version. Check that the adapter resolves the matching runtime automatically. Run `python -m pip check` in each environment.
 
-If an upload fails, inspect which files reached PyPI before retrying the failed job. PyPI [does not allow filenames to be reused](https://docs.pypi.org/publishing/troubleshooting/). The standard workflow creates a new GitHub release before any upload. For an existing release, preserve the original tag and verified artifacts.
+If an upload fails, inspect which files reached PyPI. Retry only the failed job in the same run if neither file for that package was accepted and the original artifact is available. If either file reached PyPI, compare its digest and investigate before taking further action. PyPI [does not allow filenames to be reused](https://docs.pypi.org/publishing/troubleshooting/). A new publication request creates a new GitHub release. Preserve the existing tag and verified files.
 
 ## Verify the adapter locally
 

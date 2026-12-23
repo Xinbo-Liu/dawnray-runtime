@@ -1,4 +1,4 @@
-"""单操作执行与读取共用的业务身份。持久化键和工具意图分别校验。"""
+"""先按业务键找到原操作，再核对工具和参数。执行与查询使用同一规则，避免把误用旧键当成新请求。"""
 
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -10,7 +10,7 @@ from dawnray_runtime.strict_json import dumps_canonical_json, loads_strict_json
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OperationTarget:
-    """宿主为同一业务动作提供稳定作用域、键及原始参数。"""
+    """应用用作用域和键标识一次业务操作，并提供原来的工具名和参数以供核对。"""
 
     scope: str = field(repr=False)
     key: str = field(repr=False)
@@ -18,7 +18,10 @@ class OperationTarget:
     arguments: dict[str, object] = field(repr=False)
 
     def bind(self) -> tuple[str, ToolCall]:
-        """沿用单操作根标识的编码，将当前参数固定为规范 JSON。"""
+        """只用 scope 和 key 定位根任务，另行比对工具名和按统一格式编码的 JSON 参数。
+
+        若把参数也用于定位，同一个键换了参数就会创建新操作，原本应当报告的冲突也会被掩盖。
+        """
         if not all(isinstance(value, str) and value.strip() for value in (self.scope, self.key)):
             raise ValueError("operation_identity_required")
         encoded = dumps_canonical_json(self.arguments)
@@ -28,7 +31,7 @@ class OperationTarget:
         return root, ToolCall(call_ref=self.key, tool_ref=self.tool, arguments_json=encoded)
 
     def check_arguments(self, call: ToolCall) -> None:
-        """宿主回调可能持有可变实参，核权后须复核原始意图。"""
+        """应用回调可能改动传入的参数对象。权限检查结束后，再与原调用比对一次。"""
         if dumps_canonical_json(self.arguments) != call.arguments_json:
             raise ValueError("operation_arguments_changed")
 

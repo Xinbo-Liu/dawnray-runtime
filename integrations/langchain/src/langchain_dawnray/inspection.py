@@ -1,4 +1,4 @@
-"""从获权的持久检查点定位未决调用，无需启动图或构造工具运行上下文。"""
+"""从已保存的检查点定位结果未知的调用。查询只需要读取权限，无需启动图或构造工具执行环境。"""
 
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -20,7 +20,7 @@ async def inspect_expired_tool(
     key: Callable[[StateSnapshot], str] | None = None,
     expected_attempt_ref: str | None = None,
 ) -> Observation:
-    """核实检查点中原计划的写入。资源和业务键由宿主按当前权限重新解析。"""
+    """核实原计划中的写入。应用根据检查点重新确定目标资源和业务键，并检查当前调用方的读取权限。"""
     if not isinstance(checkpoint, StateSnapshot):
         raise ValueError("checkpoint_required")
     if not callable(authorize):
@@ -28,7 +28,7 @@ async def inspect_expired_tool(
     check_mode(identity_mode)
 
     def location() -> tuple[str, str, str | None]:
-        """检查点位置由线程、命名空间和存档编号共同确定。"""
+        """用线程、命名空间和检查点编号定位原计划，避免混用不同次保存的状态。"""
         config = checkpoint.config.get("configurable", {})
         thread, saved = config.get("thread_id"), config.get("checkpoint_id")
         if not all(isinstance(v, str) and v.strip() for v in (thread, saved)):
@@ -44,7 +44,7 @@ async def inspect_expired_tool(
     original = dumps_canonical_json(plan.tool_calls)
 
     def resolve() -> tuple[str, str]:
-        """作用域和业务键回调也能接触检查点，必须在回调返回后核对位置和整批计划。"""
+        """计算作用域和业务键的回调也能访问检查点。回调返回后，须确认检查点位置和整批计划都未改变。"""
         identity = resolve_identity(checkpoint, mode=identity_mode, thread=position[0], message=message,
                                     ref=tool_call_id, scope=scope, key=key)
         current = saved_plan(checkpoint.values)
@@ -56,7 +56,7 @@ async def inspect_expired_tool(
     target = OperationTarget(scope=namespace, key=call_key, tool=call["name"], arguments=call["args"])
 
     async def check() -> None:
-        """独立核对当前读取权限和原业务目标，不能用执行授权代替。"""
+        """重新检查读取权限和原业务目标。曾经获准执行工具，不能证明现在仍有权查看结果。"""
         await require_authorized(authorize(checkpoint))
         if resolve() != (namespace, call_key):
             raise ValueError("operation_identity_changed")

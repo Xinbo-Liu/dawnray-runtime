@@ -1,4 +1,4 @@
-"""用同一业务键连接同步、异步及结构化调用，核实已发布的审查摘要。"""
+"""同一条审查摘要先后经由同步、异步和结构化工具入口提交。用同一业务键找回原评论，避免重复发布。"""
 
 import asyncio
 from pathlib import Path
@@ -18,7 +18,7 @@ class Summary(BaseModel):
 
 
 def demo(path: Path) -> None:
-    """首次响应丢失后，通过外部记录恢复原编号，再次调用复用已核实的结果。"""
+    """首次响应丢失后，从服务查回原编号。再换一个入口调用，仍应复用这份已核实的回执。"""
     comments: list[str] = []
 
     async def post(reference: str, arguments: dict[str, object]) -> str:
@@ -32,7 +32,7 @@ def demo(path: Path) -> None:
         return f"comment #{comments.index(reference) + 1}" if reference in comments else None
 
     def bind() -> RecoveryTool:
-        """从宿主配置重建工具，保持业务键不变。"""
+        """从应用配置重建工具。保留原业务键，才能跨入口找到同一次操作。"""
         return RecoveryTool(
             name="post_summary", description="Post a PR summary.", args_schema=Summary,
             executor=ToolExecutor(path), scope="tenant-a/reviews", key="pr-42/report-1",

@@ -1,4 +1,4 @@
-"""图节点与中间件共用的计划验证、操作身份、参数注入和回执转换。"""
+"""图节点和中间件各自决定调用顺序，在这里按同一规则核对计划、执行单项操作，并把回执交还给当前调用。"""
 
 import json
 from collections.abc import Awaitable, Callable, Mapping
@@ -29,19 +29,19 @@ _current = ContextVar[str]("dawnray_execution_ref")
 
 
 def execution_ref() -> str:
-    """在工具函数内取本次操作的稳定标识，可传给支持幂等键的服务。"""
+    """在工具内部取得本次操作的执行标识。重试时标识不变，可传给支持幂等键的服务。"""
     return _current.get()
 
 
 def _isolate_plan(request: ToolCallRequest) -> tuple[ToolCallRequest, AIMessage]:
-    """隔离本轮工具调用列表，防止回调改写同批其他调用。历史消息和宿主资源仍共享。"""
+    """为每项调用复制本轮计划，避免回调改写同批其他调用。历史消息和应用资源仍与原图共享。"""
     if request.runtime.state is not request.state:
         raise ValueError("operation_identity_changed")
     message = saved_plan(request.state)
     call = request.tool_call
     calls = deepcopy(message.tool_calls)
     planned = next((item for item in calls if item["id"] == call["id"]), None)
-    # 与执行器使用同一 JSON 语义。字典相等会混淆 true、1 和 1.0。
+    # Python 的字典比较会把 true、1 和 1.0 视为相等。按执行器使用的 JSON 规则比较才能区分它们。
     if planned is None or dumps_canonical_json(planned) != dumps_canonical_json(call):
         raise ValueError("expected a registered tool and an unchanged call from the saved plan")
     plan = message.model_copy(update={"tool_calls": calls})
@@ -50,7 +50,7 @@ def _isolate_plan(request: ToolCallRequest) -> tuple[ToolCallRequest, AIMessage]
 
 
 def _matching(result: ToolMessage | Command, call_id: str, name: str) -> ToolMessage:
-    """核对当前请求与回执的身份，缺名时使用计划中的名称。"""
+    """确认回执属于当前调用。工具名缺失时可按计划补齐，名称冲突时不能替换。"""
     if (not isinstance(result, ToolMessage) or result.status != "success"
             or result.tool_call_id != call_id or result.name not in (None, name)):
         raise ValueError("expected a matching, successful ToolMessage")
@@ -58,19 +58,19 @@ def _matching(result: ToolMessage | Command, call_id: str, name: str) -> ToolMes
 
 
 def _receipt(result: ToolMessage | Command, call_id: str, name: str) -> str:
-    """保存回执内容和附件，交付时按当前计划绑定调用编号。"""
+    """保存回执及附件时去掉原消息和调用编号。返回结果时使用当前计划的编号，避免混用不同线程的消息。"""
     message = _matching(result, call_id, name)
     return json.dumps(message.model_dump(exclude={"id", "tool_call_id"}), allow_nan=False)
 
 
 def _validate_input(tool: BaseTool, request: ToolCallRequest) -> None:
-    """用工具声明的输入模型校验本次注入值，只把模型可见参数写入操作记录。"""
+    """用工具声明的输入模型检查本次注入的值。操作记录只保留模型可见的参数，避免把图状态一起保存。"""
     visible = tool.tool_call_schema
     if isinstance(visible, dict):
-        return  # 纯 JSON 描述由宿主工具解释。
+        return  # 工具只声明了 JSON 参数时，由应用的工具实现解释这些约束。
     args = request.tool_call["args"].copy()
     full = tool.get_input_schema()
-    # 只用派生模型识别哪些字段由框架提供。它不保留原模型的自定义验证器。
+    # 派生模型只用来识别框架注入的字段。自定义校验器仍在原模型上，实际校验必须使用原模型。
     annotations = get_all_basemodel_annotations(full)
     hidden = annotations.keys() - get_all_basemodel_annotations(visible).keys()
     if hidden.intersection(args):
@@ -103,7 +103,7 @@ def _validate_input(tool: BaseTool, request: ToolCallRequest) -> None:
     try:
         full.model_validate(args)
     except ValidationError as error:
-        # 缺字段和整体校验的错误可能携带整份图状态。只向调用者展示原始模型输入。
+        # 缺少字段或整体验证失败时，异常可能带出整份图状态。只向调用方展示模型原本提供的输入。
         if hidden and any(not issue["loc"] or issue["loc"][0] in hidden or issue["input"] is args
                           for issue in error.errors()):
             raise ValidationError.from_exception_data(full.__name__, [{
@@ -115,7 +115,12 @@ def _validate_input(tool: BaseTool, request: ToolCallRequest) -> None:
 
 @dataclass(kw_only=True, eq=False)
 class _Recovery:
-    """工具执行和外部查询共享调用身份及当前授权。"""
+    """默认按线程隔离回执。跨线程复用时，应用用 scope 和 key 指明同一项操作，
+    再用 authorize 判断当前调用方能否访问目标资源和回执。
+
+    本次请求按 recovery 选择策略，未指定时使用 block_unknown。恢复时原计划也必须允许重试。
+    保存回执时去掉消息和调用编号，返回时再绑定到当前计划，以免新线程收到旧线程的编号。
+    """
 
     journal: str | Path
     configuration: RuntimeConfiguration = field(default_factory=RuntimeConfiguration)
@@ -128,7 +133,7 @@ class _Recovery:
     authorize: Callable[[ToolCallRequest], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
-        """拒绝缺少隔离或核权条件的跨线程配置，构造时固定日志路径。"""
+        """固定日志路径，并检查应用是否已为跨线程共享指定作用域、业务键和授权回调。"""
         self._check_options()
         if not callable(self.scope):
             check_scope(self.identity_mode, self.scope)
@@ -136,13 +141,13 @@ class _Recovery:
                                       delivery_timeout_seconds=self.delivery_timeout_seconds)
 
     def _check_options(self) -> None:
-        """构造和使用时都核对身份模式，业务模式必须同时提供键和授权回调。"""
+        """使用前重新核对身份模式，防止构造后修改配置，导致业务模式缺少键或权限检查。"""
         check_mode(self.identity_mode)
         if self.identity_mode == "business" and (not callable(self.key) or not callable(self.authorize)):
             raise ValueError("business identity requires key and authorize callbacks")
 
     def _identity(self, request: ToolCallRequest, thread: str, message: str, ref: str) -> tuple[str, str]:
-        """线程模式把线程号纳入作用域，业务模式用独立的作用域结构跨线程识别同一操作。"""
+        """根据当前模式确定操作的作用域和键。线程模式始终把线程号算在作用域内。"""
         self._check_options()
         return resolve_identity(request, mode=self.identity_mode, thread=thread, message=message, ref=ref,
                                 scope=self.scope, key=self.key)
@@ -151,7 +156,11 @@ class _Recovery:
         self, request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage:
-        """核对已保存的计划，按操作身份执行、回查或复用回执，交付时绑定当前调用编号。"""
+        """用已保存的计划恢复当前调用。只有确实要执行工具时才进入 handler。
+
+        查询服务和复用回执都要重新核对计划、作用域和权限。结果仍不明确时暂停图。
+        收到恢复信号后，节点会重新读取日志并核实结果，不能直接把信号中的值当成服务回执。
+        """
         info = request.runtime.execution_info
         saver = request.runtime.config.get("configurable", {}).get(CONFIG_KEY_CHECKPOINTER)
         if (info is None or not isinstance(info.thread_id, str) or not info.thread_id.strip()
@@ -169,7 +178,7 @@ class _Recovery:
         thread, message, arguments = info.thread_id, cast(str, plan.id), call["args"]
 
         def check_binding() -> None:
-            """核对线程、工具和原计划，确保授权与框架注入使用同一份调用状态。"""
+            """确认线程、工具和计划都没有变化，保证框架注入工具的状态就是刚才检查权限时使用的状态。"""
             config = runtime.config.get("configurable", {})
             if (request.runtime is not runtime or request.state is not state or runtime.state is not state
                     or runtime.store is not store or runtime.context is not context
@@ -190,7 +199,7 @@ class _Recovery:
         check_binding()
 
         async def authorize() -> None:
-            """注入资源可能在等待授权或外部回查时变化，只有原计划可以继续。"""
+            """等待授权或查询服务时，图注入的资源可能已改变。因此还要核对原来的作用域、键和计划。"""
             if self.authorize is not None:
                 await require_authorized(self.authorize(request))
             if self._identity(request, thread, message, ref) != (scope, key):
@@ -198,7 +207,7 @@ class _Recovery:
             check_binding()
 
         async def invoke(identity: str) -> str:
-            """让原生节点处理参数校验、工具注入与追踪。"""
+            """只在工具运行期间提供执行标识。参数校验、资源注入和调用跟踪仍由原框架处理。"""
             token = _current.set(identity)
             try:
                 return _receipt(await handler(request), ref, name)
@@ -206,7 +215,7 @@ class _Recovery:
                 _current.reset(token)
 
         async def reconcile(identity: str) -> str | NotApplied | None:
-            """仅宿主的可信回查可补录结果或确认操作未发生。"""
+            """由应用查询可信的服务记录，判断能否找回原回执或确认此前所有尝试均未生效。"""
             if self.reconcile is None:
                 return None
             result = await self.reconcile(request, identity)
@@ -224,7 +233,7 @@ class _Recovery:
                 authorize=authorize,
             )
         except ToolOutcomeUnknown as error:
-            # 恢复会从节点开头重查。跳过已保存的 resume 值，绝不把这些值当作外部收据。
+            # 恢复时节点会从头查询。若仍无法确认，就跳过已经保存的恢复信号，等待新的核实机会。
             while True:
                 interrupt({"reason": error.reason, "tool": name,
                            "tool_call_id": ref, "execution_ref": error.execution_ref})

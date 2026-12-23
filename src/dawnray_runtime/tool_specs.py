@@ -1,9 +1,9 @@
-"""定义内置工具的参数和操作策略，供任务委派、进度查询和上下文回读使用。"""
+"""定义模型如何委派子任务、查询进度和读取原文。每个操作都按重复执行可能造成的影响选择恢复策略。"""
 
 from dawnray_runtime.delegation import DELEGATION_ROLES, MAX_GOAL_LENGTH
 from dawnray_runtime.tool_catalog import ToolOperation, define_tool
 
-# 委派按持久调用标识复用已创建的子任务，三个读取操作可直接重试。
+# 委派重试时按执行标识找回已创建的子任务，避免重复创建。其余三项只读操作可以直接重试。
 _CONTROL = (ToolOperation("execute", recovery="safe_retry"),)
 
 _DELEGATE = define_tool(

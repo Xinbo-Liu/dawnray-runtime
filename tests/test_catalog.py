@@ -1,4 +1,4 @@
-"""验证本地工具目录只接受能够完整检查的参数约束。"""
+"""工具声明的约束如果无法完整执行，就应在登记时被拒绝，避免模型和执行端采用不同规则。"""
 
 import json
 import unittest
@@ -24,7 +24,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((error.exception.reference, error.exception.code), ("read", code))
 
     async def test_builtin_parameters_respect_types_and_bounds(self) -> None:
-        """整数参数拒绝布尔值，委派角色和消息页范围服从各自的工具定义。"""
+        """整数参数不能接收布尔值，委派角色和消息页范围也必须与各自的工具定义一致。"""
         catalog = FlatToolCatalog(AGENT_TOOL_SPECS)
         valid = {"message_index": 0, "limit": 1}
         self.assertEqual(await catalog.argument_issues("agent.read_context", json.dumps(valid)), ())
@@ -63,7 +63,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(issue.rule, rule)
 
     def test_operation_selection_keeps_schema_and_retry_policy_together(self) -> None:
-        """可见操作随授权和委派范围收窄，同名定义不能替换参数约束或借用重试许可。"""
+        """任务权限和委派规则只能缩小可用范围。同名定义不能借此修改参数约束或取得额外的重试权限。"""
         spec = define_tool(
             tool_ref="notes", description="笔记", selector="action",
             operations=(ToolOperation("read", recovery="safe_retry"), ToolOperation("write", delegatable=False)),

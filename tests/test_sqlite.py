@@ -25,7 +25,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
     """独立日志实例共享同一文件，测试不依赖进程内缓存。"""
 
     def setUp(self) -> None:
-        """每个用例使用独立文件与受理快照。"""
+        """每个测试从独立文件和任务刚受理时的快照开始，避免复用其他测试保存的进度。"""
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "进度.db"
@@ -48,7 +48,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, [(1, "accepted"), (2, "model_started"), (3, "model_completed"), (4, "job_finished")])
 
     async def test_locked_read_expires_before_unlock_and_cannot_authorize_a_write(self) -> None:
-        """外层截止先于独占锁释放。超时实例不能发布写入，新实例仍然可以接管。"""
+        """如果等待独占锁时上层任务已经超时，原实例就不能再写入。新实例仍可重新加载进度。"""
         await SQLiteJournal(self.path).save(self.snapshot, self.event)
         journal = SQLiteJournal(self.path)
         with closing(sqlite3.connect(self.path)) as owner:
@@ -64,7 +64,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await SQLiteJournal(self.path).load("a"), self.snapshot)
 
     async def test_cancelled_read_closes_the_live_connection_before_returning(self) -> None:
-        """取消恰好落在读取已打开连接时，退出前须关闭连接并丢弃读到的版本。"""
+        """在读取连接已打开时取消操作。退出前必须关闭连接，并丢弃这次读到的版本。"""
         await SQLiteJournal(self.path).save(self.snapshot, self.event)
         loop = asyncio.get_running_loop()
         opened, release, closed = asyncio.Event(), Event(), Event()
@@ -83,7 +83,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
         reading = asyncio.create_task(journal.load("a"))
         try:
             await asyncio.wait_for(opened.wait(), timeout=2)
-            # 外层超时和显式取消可能先后命中，第二次取消也必须等连接关闭。
+            # 即使先超时又收到显式取消，也必须等连接关闭后再退出。
             for _ in range(2):
                 reading.cancel()
                 await asyncio.sleep(0)
@@ -98,7 +98,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
             await journal.save(self.snapshot, self.event, expected=self.snapshot)
 
     async def test_temporary_lock_allows_a_read_after_unlock(self) -> None:
-        """遇到真实的读锁冲突后释放锁，仍有预算的读取可以取得已保存版本。"""
+        """先让读取遇到实际的锁冲突，再释放锁。只要仍有时间，就应该能读到已保存的版本。"""
         await SQLiteJournal(self.path).save(self.snapshot, self.event)
         loop = asyncio.get_running_loop()
         blocked = asyncio.Event()
@@ -149,7 +149,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(reader.attempts, 2)
 
     async def test_conflicting_and_cross_root_writes(self) -> None:
-        """首次重复插入、旧执行者和跨任务事件均不得覆盖最新进度。"""
+        """无论是重复创建任务、使用旧版本续写，还是写入其他任务的事件，都不能覆盖最新进度。"""
         writer, other = SQLiteJournal(self.path), SQLiteJournal(self.path)
         await writer.save(self.snapshot, self.event)
         self.assertEqual(self.snapshot, await other.load("a"))
@@ -189,7 +189,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await writer.load("a"), self.snapshot)
 
     async def test_latest_event_changes_block_restart_and_rollback_append(self) -> None:
-        """模型登记即使没有请求正文，修改其事件或摘要也必须阻止接管和续写。"""
+        """即使没有保存模型请求正文，改动登记事件或摘要也必须阻止新进程恢复或续写。"""
         job = replace(self.snapshot.job("a"), model_inflight=True)
         registered = replace(self.snapshot, model_calls=1, jobs=(job,))
         for change in ("UPDATE dawnray_events SET kind='cancelled'",
@@ -283,7 +283,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT version, snapshot FROM dawnray_snapshots").fetchall(), [(1, old)])
 
     async def test_inconsistent_event_and_snapshot_heads_prevent_recovery(self) -> None:
-        """残留事件意味着原操作曾经登记，不能按新任务重新派发。"""
+        """仍有事件说明原操作曾经登记过。即使快照缺失，也不能把它当成新任务再执行一次。"""
         await SQLiteJournal(self.path).save(self.snapshot, self.event)
         with closing(sqlite3.connect(self.path)) as db:
             for statement in ("UPDATE dawnray_snapshots SET version=2", "DELETE FROM dawnray_snapshots"):
@@ -298,7 +298,7 @@ class SQLiteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(db.execute("SELECT version FROM dawnray_events").fetchall(), [(1,)])
 
     async def test_direct_insert_cannot_reuse_a_root_with_only_later_events(self) -> None:
-        """即使旧事件已归档且版本 1 空闲，直接保存也不能重用仍有历史的任务。"""
+        """归档早期事件后，版本 1 可能已不存在。只要还有历史记录，首次保存就不能复用该任务标识。"""
         journal = SQLiteJournal(self.path)
         await journal.save(self.snapshot, self.event)
         await journal.save(self.snapshot, self.event, expected=self.snapshot)

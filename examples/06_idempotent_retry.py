@@ -1,4 +1,4 @@
-"""模拟 PR 评论已保存但回复丢失，检查重试是否复用同一条评论。"""
+"""评论已经发布，回复却在途中丢失。比较默认暂停和允许重试时，服务实际保存了几条评论。"""
 
 import asyncio
 import json
@@ -30,15 +30,15 @@ def plan(request: ModelRequest) -> ModelTurn:
 
 
 class Comments(LocalTools):
-    """模拟评论服务，按执行标识保存评论并返回第一次分配的编号。"""
+    """用执行标识识别重试。即使再次收到请求，模拟服务也只返回第一次分配的评论编号。"""
 
     def __init__(self, db: sqlite3.Connection, policy: ToolRecovery) -> None:
-        """恢复时新建工具实例，评论数据保留在同一个本地服务中。"""
+        """重启时重建工具，但沿用原服务的数据，避免把清空评论误认为去重成功。"""
         super().__init__(review_tool(post_policy=policy).for_operations("post_summary"))
         self.db = db
 
     async def execute(self, job: RuntimeJob, call: ToolCall) -> ToolResult:
-        """同一次调用的重试沿用 reference，每次尝试的 attempt_ref 则不同。"""
+        """服务凭不变的 reference 找回原评论，日志凭每次不同的 attempt_ref 区分各次尝试。"""
         record = job.record_for(call)
         body = summary(json.loads(call.arguments_json)["check"])
         with self.db:
@@ -54,7 +54,7 @@ class Comments(LocalTools):
 
 
 async def demo(policy: ToolRecovery) -> None:
-    """从最新快照重新启动引擎，核对任务状态、调用次数和实际保存的评论。"""
+    """从最新快照恢复，再对照任务状态、调用次数和服务中的评论数，确认重试有没有重复写入。"""
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE comments(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE, body TEXT NOT NULL)")
         journal = MemoryJournal()
@@ -74,7 +74,7 @@ async def demo(policy: ToolRecovery) -> None:
         else:
             raise RuntimeError("Expected the first reply to be lost")
 
-        # 恢复前独立读取评论，验证故障确实发生在写入完成之后。
+        # 先独立读取服务记录，确认中断发生在写入之后，再让引擎恢复。
         saved = db.execute("SELECT id, ref, body FROM comments").fetchall()
         original = journal.latest.job(journal.latest.root_ref).calls[0]
         if len(saved) != 1 or saved[0][1:] != (original.reference, summary("tests")) or original.result is not None:

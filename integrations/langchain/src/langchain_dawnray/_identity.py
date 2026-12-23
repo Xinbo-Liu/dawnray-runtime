@@ -1,4 +1,4 @@
-"""图执行和检查点查询共享的计划校验与操作身份，不依赖工具执行器。"""
+"""执行工具和从检查点查询结果时，必须用同一套规则识别原操作。将规则放在这里，查询时就无需启动工具执行器。"""
 
 import json
 from collections.abc import Callable
@@ -11,7 +11,7 @@ IdentityMode = Literal["thread", "business"]
 
 
 def saved_plan(state: dict[str, Any]) -> AIMessage:
-    """检查末条助手消息和整批调用编号，避免不同调用共用回执。"""
+    """从末条助手消息取回计划，核对整批调用编号，防止两项操作误用同一份回执。"""
     if not isinstance(state, dict) or not state.get("messages"):
         raise ValueError("expected a checkpointed AIMessage with valid tool calls")
     message = state["messages"][-1]
@@ -25,13 +25,13 @@ def saved_plan(state: dict[str, Any]) -> AIMessage:
 
 
 def check_mode(mode: str) -> None:
-    """两种持久化身份使用不同作用域，不能回退到其他模式。"""
+    """两种模式在日志中查找记录的方式不同。不能将无法识别的配置自动换成另一种模式。"""
     if mode not in ("thread", "business"):
         raise ValueError("identity_mode must be 'thread' or 'business'")
 
 
 def check_scope(mode: str, namespace: str) -> None:
-    """跨线程回执必须由宿主划定可共享的应用、租户和资源边界。"""
+    """跨线程共享回执时，应用须明确指定作用域，以便区分不同应用、租户和资源。"""
     if not isinstance(namespace, str) or not namespace.strip():
         raise ValueError("expected a nonempty application scope")
     if mode == "business" and namespace.strip() == DEFAULT_SCOPE:
@@ -42,7 +42,11 @@ def resolve_identity[T](
     source: T, *, mode: IdentityMode, thread: str, message: str, ref: str,
     scope: str | Callable[[T], str], key: Callable[[T], str] | None,
 ) -> tuple[str, str]:
-    """在线执行和离线查询共用三种编码，不能改写既有操作的持久身份。"""
+    """将计划中的调用对应到工具日志里的作用域和键。
+
+    默认用消息编号和调用编号定位。提供业务键后，同一线程的新计划也能找到原操作。
+    只有业务模式从作用域中移除线程号，允许另一个线程复用回执。查询时必须沿用原编码。
+    """
     namespace = scope(source) if callable(scope) else scope
     check_scope(mode, namespace)
     if key is None and mode == "thread":

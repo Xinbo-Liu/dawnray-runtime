@@ -1,4 +1,4 @@
-"""大工具批次投影、原文回读、数值不变和私有续接隔离。"""
+"""检查缩短模型输入后能否读回原文和原数值，同时确保模型接续对话所需的私有状态不会进入工具结果。"""
 
 import json
 import unittest
@@ -27,14 +27,14 @@ _READBACK = (_CONTEXT.model_definition(),)
 
 
 def restored_job(job: RuntimeJob) -> RuntimeJob:
-    """用真实快照编解码验证压缩索引可跨进程保存。"""
+    """把快照编码后重新读入，确认新进程仍能用保存的索引找到原文。"""
     snapshot = RuntimeSnapshot(job.job_ref, 1000.0, RuntimeLimits(), (job,))
     return loads_snapshot(dumps_snapshot(snapshot)).job(job.job_ref)
 
 
 class ContextTests(unittest.TestCase):
     def test_plain_request_counts_tools_and_expanded_observation_at_byte_boundary(self) -> None:
-        """普通请求计入工具定义与展开后的宿主观测，含转义和多字节字符。"""
+        """计算普通请求的大小时，要计入工具定义、展开成消息的应用观测、转义符和多字节字符。"""
         user = ModelMessage(role=MessageRole.USER, content_text="核查")
         job = RuntimeJob("root", user.content_text, (user,))
         context = ModelRequestContext(host_observation=HostToolObservation("fact", '🌊"\n' * 160))
@@ -69,7 +69,7 @@ class ContextTests(unittest.TestCase):
             project_model_request(job, _READBACK, exact - 1, context=context)
 
     def test_tool_turn_body_is_not_presented_as_a_delivered_answer_in_later_requests(self) -> None:
-        """当前工具轮的未交付文字留在原日志，后续请求只续接工具身份和供应商私有状态。"""
+        """当前轮未交付的文字只留在原日志里。下一轮沿用工具调用标识和提供方的私有状态。"""
         goal = ModelMessage(role=MessageRole.USER, content_text="说明这份资料。")
         job = RuntimeJob("root", goal.content_text, (goal,))
         call = ToolCall(call_ref="read", tool_ref="reader")
@@ -88,7 +88,7 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn("private-state", reread["text"])
 
     def test_fresh_request_context_preserves_static_prefix_and_tool_exchange(self) -> None:
-        """时钟变化只改变动态段，系统约束、用户消息和完整工具交换不被重排或持久化改写。"""
+        """调整时钟只能改变动态内容。系统约束、用户消息及工具调用和结果的原顺序都应保持不变。"""
         for with_system_prefix in [False, True]:
             with self.subTest(with_system_prefix=with_system_prefix):
                 system = ModelMessage(role=MessageRole.SYSTEM, content_text="固定系统约束" * 100)
@@ -135,7 +135,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(json.loads(read_context_page(job, 1, 0, 20))["text"], draft.content_text[:20])
 
     def test_token_capacity_compacts_to_the_reported_input_budget(self) -> None:
-        """不同分词缺口按需缩小。原文保留，正文阶段复用缩小结果。"""
+        """根据实测超出的令牌数决定压缩幅度。保留原文，生成最终回答时沿用已缩短的输入。"""
         goal = ModelMessage(role=MessageRole.USER, content_text="比较两个结果")
         job = RuntimeJob("root", goal.content_text, (goal,))
         for index in range(2):
@@ -224,7 +224,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(project_model_request(restored, _READBACK, 262144), projection)
 
     def test_complete_parallel_tool_exchange_accepts_result_order_independent_of_call_order(self) -> None:
-        """完整并行交换以调用身份配对，合法的不同返回顺序不能被折叠分组误判为残缺。"""
+        """并行调用可以按不同的顺序返回。折叠时要按编号配对，不能因为顺序不同就判定回执缺失。"""
         goal = ModelMessage(role=MessageRole.USER, content_text="核对两份资料。")
         calls = (ToolCall(call_ref="first", tool_ref="reader"), ToolCall(call_ref="second", tool_ref="reader"))
         job = RuntimeJob("root", goal.content_text, (goal,))
@@ -235,7 +235,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(request.messages, job.messages)
 
     def test_compaction_cannot_hide_invalid_tool_exchanges(self) -> None:
-        """旧大交换即使会被整批省略，也不能掩盖错误工具关联或跨批次重复调用身份。"""
+        """即使整批旧消息最终都会被省略，也要先检查工具是否匹配、调用编号是否跨批次重复。"""
         for corruption in ["wrong_tool", "reused_call"]:
             with self.subTest(corruption=corruption):
                 goal = ModelMessage(role=MessageRole.USER, content_text="核对资料。")
@@ -254,7 +254,7 @@ class ContextTests(unittest.TestCase):
                     replace(job, messages=history, omitted_message_indices=(1, 2))
 
     def test_compaction_survives_snapshot_and_keeps_prefix_when_messages_are_appended(self) -> None:
-        """一次折叠留出后续空间，恢复后追加小交换不重新改写已提交的模型前缀。"""
+        """首次折叠要为后续消息留出空间，恢复后追加少量调用时无需重新改写此前已发送的消息。"""
         goal = ModelMessage(role=MessageRole.USER, content_text="核对各份资料。")
         job = RuntimeJob("root", goal.content_text, (goal,))
         for index in range(3):
@@ -283,7 +283,7 @@ class ContextTests(unittest.TestCase):
             previous = appended.request.messages
 
     def test_large_tool_results_keep_paired_calls_and_exact_original_data(self) -> None:
-        """真实 UTF-8/转义大小受到约束，原始文字、数值及引用仍完整保存在原消息。"""
+        """模型请求按 UTF-8 编码及转义后的实际大小计数，原消息中的文字、数值和引用仍应完整保留。"""
         first = ModelMessage(role=MessageRole.USER, content_text="对比两次构建的耗时。")
         job = RuntimeJob("root", first.content_text, (first,))
         calls = tuple(ToolCall(call_ref=f"call_{index}", tool_ref="knowledge.read") for index in range(2))
@@ -312,7 +312,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual("".join(pieces), source)
 
     def test_oversize_old_batch_is_removed_as_a_whole_and_private_state_is_never_readable(self) -> None:
-        """旧批次整体移出投影，回读按原消息分页，返回的调用信息不含模型私有续接。"""
+        """用索引替换整批旧消息后，仍可按原消息分页读取。工具结果不能带出模型的私有状态。"""
         goal = ModelMessage(role=MessageRole.USER, content_text="完成当前目标。")
         job = RuntimeJob("root", goal.content_text, (goal,))
         old_call = ToolCall(call_ref="old", tool_ref="reader", arguments_json=json.dumps({"text": "原参数" * 30000}))
@@ -335,7 +335,7 @@ class ContextTests(unittest.TestCase):
         self.assertIsNotNone(job.messages[1].continuation_state)
 
     def test_required_initial_messages_survive_history_and_tool_result_folding(self) -> None:
-        """显式保留多次问答，不依赖文案，旧历史和工具证据仍能按原索引折叠。"""
+        """按显式指定的索引保留多轮问答，无需匹配正文。其他旧消息和工具结果仍可折叠。"""
         history = ModelMessage(role=MessageRole.USER, content_text="早期构建日志" * 4000)
         required = (
             ModelMessage(role=MessageRole.USER, content_text="核对构建耗时与运行环境。" * 100),
@@ -388,7 +388,7 @@ class ContextTests(unittest.TestCase):
         self.assertIn(goal, projection.request.messages)
 
     def test_required_indices_reject_invalid_initial_message_references(self) -> None:
-        """保护索引须为唯一有序的真实整数，且不能指向执行过程中追加的消息。"""
+        """必须保留的索引要按顺序排列，不能重复、使用布尔值或指向执行期间新增的消息。"""
         for indices in ((-1,), (2,), (0, 0), (1, 0), (True,), (1.0,)):
             with self.subTest(indices=indices):
                 messages = (ModelMessage(role=MessageRole.USER, content_text="原目标。"),

@@ -1,4 +1,4 @@
-"""在真实进程退出点验证正常接手和拒绝恢复的条件，按外部记录计数。"""
+"""在不同步骤让进程真正退出，再对照服务端记录，检查何时能从原进度继续、何时必须停止。"""
 
 import asyncio
 import json
@@ -43,12 +43,12 @@ async def lookup(folder, ref):
     rows = effects(folder)
     if not rows or any(key != ref for key, _ in rows):
         raise AssertionError("外部记录身份不一致")
-    # 模拟服务能确认本次请求已结束且不会迟到。
+    # 模拟服务已确认本次请求结束，之后不会再产生写入。
     return "posted" if any(saved for _, saved in rows) else NotApplied()
 
 
 async def crash(folder, stage):
-    """只在子进程执行硬退出，让父进程从磁盘接管。"""
+    """只让子进程立即退出，保留父进程从磁盘读取进度并继续执行。"""
     async def invoke(ref):
         record(folder, ref, stage != "before")
         if stage in {"before", "after"}:
@@ -74,10 +74,10 @@ async def crash(folder, stage):
 
 
 class RecoveryMatrixTests(unittest.TestCase):
-    """在同一退出点上比较不同恢复条件，外部计数独立于执行日志。"""
+    """在同一中断位置比较不同的恢复条件，操作次数以外部服务的独立记录为准。"""
 
     def test_exit_after_registration_does_not_imply_dispatch(self):
-        """登记提交后立即退出，尚未进入处理器。读取和核实不能派发工具。"""
+        """登记提交后立即退出，处理器尚未执行。读取日志和核实结果都不能触发工具调用。"""
         with TemporaryDirectory() as path:
             folder = Path(path)
             self.interrupt(folder, "registered")
@@ -106,7 +106,7 @@ class RecoveryMatrixTests(unittest.TestCase):
         self.assertEqual(await read_tool_history(journal, **options), history)
 
     def test_interrupted_workers(self):
-        """每个退出点只启动一次子进程，每种接管条件使用独立的现场副本。"""
+        """每个中断位置只启动一次子进程，再为每种恢复条件复制一份独立的数据，确保起点相同。"""
         for stage in ("before", "after", "complete", "reconciled"):
             with TemporaryDirectory() as path:
                 original = Path(path)
@@ -121,7 +121,7 @@ class RecoveryMatrixTests(unittest.TestCase):
                         asyncio.run(self.recover(folder, stage, condition))
 
     async def recover(self, folder, stage, condition):
-        """检查接管前置条件、真实写入次数、回执复用及最终账本。"""
+        """对照恢复条件、服务实际写入次数、复用的回执和日志中的最终计数。"""
         before = effects(folder)
         blocked = stage in {"before", "after"}
         unexpected = AsyncMock(side_effect=AssertionError("unexpected dispatch"))
@@ -131,7 +131,7 @@ class RecoveryMatrixTests(unittest.TestCase):
                 version, raw = db.execute("SELECT version, snapshot FROM dawnray_snapshots").fetchone()
                 envelope = json.loads(raw)
                 if condition == "changed":
-                    # 数据本身仍是有效的 v1，未决写入却失去了回查要求，或已完成操作被换了执行标识。
+                    # 快照仍符合 v1 格式，但改动可能让未知写入绕过核实，或让已完成的操作指向另一个执行标识。
                     attempt = envelope["snapshot"]["jobs"][0]["calls"][0]
                     if blocked:
                         attempt["absent_through"] = attempt["attempts"]

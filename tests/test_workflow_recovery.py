@@ -1,4 +1,4 @@
-"""以同一非去重服务比较手工核实和 Dawnray。故障落在外部事务提交与客户端收取编号之间。"""
+"""服务已经提交事务，客户端却还没收到编号。让手工恢复和 Dawnray 面对同一次中断，用允许重复写入的服务比较结果。"""
 
 import asyncio
 import os
@@ -22,7 +22,7 @@ EXIT_AFTER_COMMIT = 42
 
 
 class Service:
-    """记录真实请求和生效次数。任务受理与产出结果是两个独立事务。"""
+    """分别统计请求次数和实际写入次数。服务受理任务与生成最终结果分属两个事务。"""
 
     def __init__(self, db):
         self.db = db
@@ -70,7 +70,7 @@ class Service:
 
 
 async def manual(path, action, parent, send, lookup):
-    """手工对照先持久化意图、原参数和执行标识。遇到未知结果也必须暂停。"""
+    """手工恢复也要先保存要做的操作、原参数和执行标识。结果不明确时，同样要暂停后续步骤。"""
     with closing(sqlite3.connect(path)) as db:
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS intent(action PRIMARY KEY, parent, ref, receipt)")
@@ -96,7 +96,7 @@ async def manual(path, action, parent, send, lookup):
 
 
 async def protected(path, action, parent, send, lookup):
-    """每个依赖动作独立保存回执。执行器负责检测冲突、未决调用和已完成记录。"""
+    """为相互依赖的每一步分别保存回执。执行器据此识别已完成的操作、尚未确认的调用和参数冲突。"""
     try:
         return await ToolExecutor(path).execute(scope="trial", key=action, tool=action, arguments={"parent": parent},
                                                 invoke=send, reconcile=lookup)
@@ -105,7 +105,7 @@ async def protected(path, action, parent, send, lookup):
 
 
 async def workflow(service, path, execute, steps, *, crash=None, reject=False):
-    """交付绑定原接收方与真实结果。未确认时不进入下一步。"""
+    """必须把实际取得的结果交给原接收方。结果未经确认时，后续步骤仍需等待。"""
     parent = "tenant/recipient"
     for action in steps:
         if action == "deliver":
@@ -134,7 +134,7 @@ async def workflow(service, path, execute, steps, *, crash=None, reject=False):
 
 
 async def worker(folder, mode, action):
-    """为每个有副作用的步骤保留真实中断现场。"""
+    """在每个会产生外部写入的步骤中断进程，保留服务和日志当时各自保存的内容。"""
     with closing(sqlite3.connect(folder / "service.db")) as db:
         service = Service(db)
         await workflow(service, folder / "client.db", protected if mode == "protected" else manual,
@@ -144,7 +144,7 @@ async def worker(folder, mode, action):
 
 class WorkflowTests(unittest.TestCase):
     def test_each_external_commit_can_lose_its_reply(self):
-        """按服务端独立计数验证两种恢复实现，包含通知和交付自身丢回执。"""
+        """按服务的独立记录比较两种恢复方式，也要覆盖通知发出或结果交付后丢失回执的情况。"""
         for execute in (manual, protected):
             for action in (*TICKET, *TASK):
                 with self.subTest(mode=execute.__name__, action=action), TemporaryDirectory() as tmp:
@@ -157,7 +157,7 @@ class WorkflowTests(unittest.TestCase):
                         asyncio.run(self.recover(Service(db), folder / "client.db", execute, action))
 
     async def recover(self, service, path, execute, action):
-        """先核实不确定和过期分支，再沿真实未过期的原身份恢复。"""
+        """先检查结果不明或已到期时能否保持暂停，再沿用仍在有效期内的原操作继续执行。"""
         steps = TICKET if action in TICKET else TASK
         initial = service.effects()
         self.assertEqual(tuple(name for name, _, _ in initial), steps[:steps.index(action) + 1])

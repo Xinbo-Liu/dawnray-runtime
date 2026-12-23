@@ -1,4 +1,4 @@
-"""在真实 LangGraph 检查点上核对外部提交、超时、中断与重放。"""
+"""从 LangGraph 保存的检查点恢复，对照服务端的实际记录，检查超时或中断后是否重复执行。"""
 
 import json
 import sqlite3
@@ -30,7 +30,7 @@ def plan(*actions, turn="review"):
 
 
 class NodeTests(IsolatedAsyncioTestCase):
-    """切换图实例后只通过检查点和文件日志恢复。"""
+    """更换图实例后，只保留检查点和文件日志，确保恢复不依赖原进程的内存。"""
 
     def setUp(self):
         self.journal = Path(self.enterContext(TemporaryDirectory())) / "calls.db"
@@ -45,6 +45,7 @@ class NodeTests(IsolatedAsyncioTestCase):
         return builder.compile(checkpointer=self.saver)
 
     async def test_missing_reply_pauses_the_batch_until_verified(self):
+        """核实评论后才允许通知。同批工具的回执要等节点返回后才会出现在图的消息中。"""
         steps = []
         receipts = {}
         available = False
@@ -56,6 +57,8 @@ class NodeTests(IsolatedAsyncioTestCase):
             if action == "post":
                 receipts[execution_ref()] = "comment #7"
                 raise TimeoutError("reply lost")
+            if action == "notify":
+                self.assertFalse(any(isinstance(m, ToolMessage) for m in runtime.state["messages"]))
             return action
 
         async def lookup(request, identity):
@@ -107,7 +110,7 @@ class NodeTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(set(attempts)), 2)
 
     async def test_thread_keys_still_find_unversioned_records_and_refuse_replay(self):
-        """固定原线程编码的两种根标识。改变哈希会绕开旧回执并造成二次写入。"""
+        """检查线程模式下两种键生成的根任务标识。哈希算法一旦改变，就可能找不到旧回执而重复写入。"""
         writes = []
 
         @tool
@@ -135,7 +138,7 @@ class NodeTests(IsolatedAsyncioTestCase):
         self.assertEqual(writes, ["post", "post"])
 
     async def test_conflicting_receipt_stops_notification_until_corrected(self):
-        """外部回执即便带正确编号，也不能用另一工具的结果解锁下一项。"""
+        """即使编号正确，另一工具的回执也不能证明本次写入成功，后续操作仍须等待。"""
         actions = []
         supplied_name = "archive"
 
@@ -225,7 +228,7 @@ class NodeTests(IsolatedAsyncioTestCase):
                 await graph.ainvoke(state, self.config, durability="sync")
 
     async def test_injected_fields_preserve_field_and_model_checks(self):
-        """校验使用真实调用编号和图状态，错误计划不生成外部操作。"""
+        """校验时使用实际的调用编号和图状态。计划有误时，外部服务不应收到请求。"""
         class Args(BaseModel):
             action: str
             ref: Annotated[str, InjectedToolCallId]
@@ -266,7 +269,7 @@ class NodeTests(IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("read", "review-0", "review")])
 
     async def test_validation_error_after_handler_entry_still_needs_confirmation(self):
-        """工具自身写入后校验响应失败，不能按输入预检失败自动重发。"""
+        """工具可能已经写入成功，只是在校验响应时出错。若误判为输入校验失败，就可能重复写入。"""
         class Response(BaseModel):
             number: int
 

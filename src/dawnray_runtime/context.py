@@ -1,4 +1,4 @@
-"""按中立请求的 UTF-8 JSON 容量投影消息。保留原消息供授权回读。"""
+"""为本轮模型请求选择能放进输入上限的消息。只缩短发给模型的内容，保留快照原文供获准的任务读取。"""
 
 import json
 from dataclasses import asdict, dataclass, replace
@@ -24,14 +24,14 @@ _NOTICE = ModelMessage(role=MessageRole.SYSTEM,
 
 
 def _encoded(value: object) -> bytes:
-    """与中立请求相同的 UTF-8 JSON 口径，包含转义及模型私有续接大小。"""
+    """按请求实际使用的 UTF-8 JSON 编码计数，转义字符和模型接续对话所需的私有数据也占空间。"""
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
 def _folded_message(
     message: ModelMessage, index: int, reader: ToolDefinition | None, preview_chars: int,
 ) -> ModelMessage:
-    """以原索引、字符数和摘要标识正文，有回读工具时附上工具名。"""
+    """用原消息的索引、字符数和摘要代替正文。如果本轮允许读取原文，再注明可用的工具名。"""
     text = message.content_text
     preview = {"head": text[:preview_chars], "tail": text[-preview_chars:]} if preview_chars and (
         len(text) > 2 * preview_chars) else {}
@@ -43,7 +43,7 @@ def _folded_message(
 
 @dataclass(frozen=True, slots=True)
 class ModelRequestContext:
-    """本次调用的动态消息与工具正文投影。消息角色、工具身份和持久原文归执行器所有。"""
+    """应用可以为本轮补充消息或调整工具结果的显示内容。原消息、角色和调用标识仍由引擎保存。"""
 
     messages: tuple[ModelMessage, ...] = ()
     tool_texts: tuple[tuple[int, str], ...] = ()
@@ -59,7 +59,7 @@ _EMPTY_CONTEXT = ModelRequestContext()
 
 @dataclass(frozen=True, slots=True)
 class ModelContextProjection:
-    """单次请求及其折叠、移出索引。执行器将索引随尝试开始或容量失败步骤保存。"""
+    """同时保留发给模型的请求和折叠、移出的消息索引。登记尝试或记录容量不足时，引擎会保存这些索引。"""
 
     request: ModelRequest
     folded_message_indices: tuple[int, ...]
@@ -67,7 +67,7 @@ class ModelContextProjection:
 
     def compact(self, job: RuntimeJob, tools: tuple[ToolDefinition, ...], context: ModelRequestContext,
                 capacity: ModelInputCapacity | None) -> "ModelContextProjection":
-        """按实测容量继续缩减投影。索引不变时保留原请求及其输出约束。"""
+        """根据模型提供方实际测得的容量继续压缩。若索引没有变化，就保留原请求及其输出约束。"""
         if (isinstance(self.request, StructuredModelRequest) or capacity is None
                 or capacity.context_tokens <= capacity.output_tokens):
             return self
@@ -82,7 +82,7 @@ class ModelContextProjection:
 
 
 def _batch_receipt(indices: tuple[int, ...], reader: ToolDefinition | None) -> ModelMessage:
-    """在原交换位置放置整批回读索引，保留其余消息的顺序与表达。"""
+    """在原位置用一条索引代替整批工具调用和结果，其他消息的顺序与内容保持不变。"""
     return ModelMessage(role=MessageRole.SYSTEM, content_text=_encoded({
         "stored_messages": indices, "content_available": False,
         **({"read_with": reader.tool_ref} if reader is not None else {})}).decode())
@@ -92,24 +92,26 @@ def project_model_request(
     job: RuntimeJob, tools: tuple[ToolDefinition, ...], maximum_bytes: int,
     *, context: ModelRequestContext = _EMPTY_CONTEXT, capacity: ModelInputCapacity | None = None,
 ) -> ModelContextProjection:
-    """复用持久投影索引，按完整交换压缩请求，原消息通过授权回读。
+    """根据可用空间构建本轮请求，沿用此前保存的索引，保证仍能按原位置找到被折叠的消息。
 
-    有回读工具时，按消息、工具和私有续接的 UTF-8 JSON 字节计算容量。超过 maximum_bytes 的
-    八分之七时先折叠较早正文，再尝试整批移出旧交换，目标为预算的一半。仍超高水位时，
-    再折叠最近工具交换和受优先保留的前文问答。必要消息保持完整。首次引入回执须取得净节省。
-    精确分词超限时，按可用输入与实测输入的比例缩减。最近问答可保留首尾预览，高水位下继续缩短。
-    单次请求的必要上下文不参与折叠。无回读工具时只渲染已保存的索引，回执不带工具名。
-    结构化交付沿用已保存的索引，不再折叠新材料或开放工具。最终协议大小由模型适配器校验。
+    如果本轮允许读取原文，先按消息、工具定义和模型私有数据编码后的 UTF-8 字节数估算大小。
+    超过 maximum_bytes 的八分之七时，先折叠较早的正文，再尝试用索引替换整批旧调用和结果，
+    目标是降到上限的一半。仍超过八分之七时，才考虑最近的工具结果和前一轮问答。
+    最近的问答可以保留首尾预览，空间不足时再缩短。首次加入索引和读取工具后，总大小必须减小。
+
+    模型提供方若报告令牌超限，改按可用输入与实测输入的比例压缩。必需的消息和本轮补充的上下文
+    始终保留。没有读取工具时只显示已有索引，省略工具名。生成结构化回答时同样沿用已有索引，
+    不再折叠新资料或提供工具。适配器负责核对转换为提供方协议后的实际大小。
     """
     if context.response_schema_json is not None:
-        # 结构化交付没有回读轮次。避免工具目录挤占正文预算或使证据在交付前被折叠。
+        # 生成结构化回答时，模型没有下一轮机会读取原文。移除工具定义，也就不会再折叠新的资料。
         tools = ()
     elif context.deferred_tools:
         tools = tuple(tool for tool in tools if tool.tool_ref not in context.deferred_tools)
     groups = model_message_groups(job.messages)
     folded, omitted = set(job.folded_message_indices), set(job.omitted_message_indices)
     reader = next((tool for tool in tools if tool.tool_ref == _CONTEXT.tool_ref), None)
-    # 先核对完整交换，再确定本次可见范围。隐藏正文仍按原索引保存在快照中。
+    # 先核对所有调用和结果是否配对，再决定本轮显示哪些内容。隐藏消息仍留在快照的原位置。
     hidden: set[int] = set()
     if superseded := context.superseded_exchanges:
         required = set(job.required_message_indices)
@@ -133,7 +135,7 @@ def project_model_request(
         question = next((i for i in reversed(range(last_answer)) if job.messages[i].role is MessageRole.USER), None)
         if question is not None:
             antecedents.add(question)
-    # 极长的前文仍可从原索引分页回读。普通长度的最近交付优先保持完整。
+    # 最近一次问答通常与当前问题直接相关，尽量保留全文。过长时仍可按索引分页读取。
     preview_chars = min(256, maximum_bytes // 1024)
     recent = {i for i in antecedents if len(job.messages[i].content_text.encode()) <= maximum_bytes // 8}
     messages: list[ModelMessage | None] = [None] * len(job.messages)
@@ -157,7 +159,7 @@ def project_model_request(
             elif index >= job.initial_message_count and message.tool_calls and message.content_text:
                 message = replace(message, content_text="")
             messages[index] = message
-    # 按折叠前的页面内容去重，恢复时已折叠的最新页仍可作为旧副本的引用目标。
+    # 在折叠前按原文识别重复页。这样恢复时，即使最新页已折叠，旧副本仍能指向它。
     latest_results: dict[tuple[str | None, str], int] = {}
     for index in reversed(range(job.initial_message_count, len(messages))):
         reply = messages[index]
@@ -177,7 +179,7 @@ def project_model_request(
     had_receipts = bool((folded | omitted) - hidden)
     total = base - 1 + sum(sizes) + sum(
         len(_encoded(asdict(message))) + 1 for message in context.messages)
-    # 宿主工具帧不占用持久索引，仍按实际消息计入投影预算。
+    # 应用临时补充的工具消息没有快照索引，但会占用本轮模型输入的空间。
     if context.host_observation is not None:
         total += sum(len(_encoded(asdict(message))) + 1
                      for message in context.host_observation.exchange(job.messages))
@@ -187,7 +189,7 @@ def project_model_request(
                         and job.messages[-1].tool_ref in {"answer_feedback", TRUNCATED_OUTPUT.tool_ref} else None)
 
     def fold(indices: tuple[int, ...]) -> None:
-        """同一交换的可折叠正文一起形成回执，不改工具参数或必要初始输入。"""
+        """同一批消息一起折叠，只替换允许缩短的正文，保留工具参数和必需的初始输入。"""
         nonlocal total
         for index in indices:
             original = job.messages[index]
@@ -202,7 +204,7 @@ def project_model_request(
                 folded.add(index)
 
     def omit_old_batches() -> None:
-        """旧交换整体换为回执。不能留下孤立调用或孤立工具结果。"""
+        """用一条索引替换整批旧调用和回执，防止模型只看到请求或只看到结果。"""
         nonlocal total
         for indices in batches[:-1]:
             if total <= target:
@@ -227,7 +229,7 @@ def project_model_request(
         total += len(_encoded(asdict(_NOTICE))) + 1 + len(_encoded(asdict(reader))) + bool(plain_tools)
         if had_receipts:
             before = total
-        # 比例使用提供方的同模板分词回执。候选是否可派发仍由提供方精确核对。
+        # 按提供方使用同一模板测出的令牌数估算压缩比例。能否发送，仍要由提供方重新检查。
         target = (before * max(0, capacity.context_tokens - capacity.output_tokens) // capacity.input_tokens
                   if capacity is not None else low)
         if capacity is not None or total > high:
@@ -243,7 +245,7 @@ def project_model_request(
             for index in sorted(recent):
                 if total > pressure:
                     fold((index,))
-            # 首尾预览只受字节预算约束，同一组持久索引在下一次派发时应生成相同内容。
+            # 首尾预览只按字节上限取舍，确保下次用同一组索引构建请求时得到相同内容。
             for index in sorted(antecedents & folded):
                 if total > high:
                     receipt = _folded_message(job.messages[index], index, reader, 0)
@@ -270,7 +272,7 @@ def project_model_request(
         request = ModelRequest(trace_id=job.job_ref, messages=visible,
             tools=tools if visible_receipts else plain_tools, max_input_bytes=maximum_bytes,
             host_observation=context.host_observation)
-    # 折叠使用增量估算。派发前按实际发送的消息、定义和输出约束统一核算中立请求。
+    # 折叠过程中只估算大小。发送前再用最终的消息、工具定义和输出约束计算完整请求的字节数。
     record = asdict(request, dict_factory=native_request_fields)
     if record.pop("host_observation", None) is not None:
         record["messages"] = [asdict(message) for message in request.provider_messages()]
@@ -280,7 +282,7 @@ def project_model_request(
 
 
 def read_context_page(job: RuntimeJob, index: int, start: int, limit: int) -> str:
-    """只读当前任务原正文与公开调用参数。适配器私有续接不会成为工具结果。"""
+    """只返回当前任务的原文和公开调用参数。模型接续对话所需的私有数据不能出现在工具结果中。"""
     message = job.messages[index]
     text = message.content_text
     if message.tool_calls:

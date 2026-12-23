@@ -1,4 +1,4 @@
-"""用 SQLite 检查点和独立的工具日志，对照原线程恢复与业务键跨线程接手。"""
+"""用 SQLite 检查点找回图的计划，用独立的工具日志找回回执。比较继续原线程与另一个线程接手的区别。"""
 
 import asyncio
 import os
@@ -21,7 +21,7 @@ CRASH = 42
 
 
 async def worker(folder: Path, restart: bool, business: bool) -> None:
-    """工具服务单独提交操作，回查时通过执行标识读取实际记录。"""
+    """模拟服务单独提交写入，恢复时可按执行标识查询服务实际保存的记录。"""
     handoff = business and restart
     evidence_available = not handoff
     with closing(connect(folder / "service.db")) as service:
@@ -38,19 +38,19 @@ async def worker(folder: Path, restart: bool, business: bool) -> None:
             return action
 
         async def lookup(request, identity):
-            """只在外部服务中存在唯一匹配记录时确认这条评论。"""
+            """只有一条评论与执行标识匹配时，才用它的编号补回缺失的回执。"""
             if not evidence_available:
                 return None
             rows = service.execute("SELECT rowid FROM effects WHERE action='comment' AND ref=?", (identity,)).fetchall()
             return f"comment #{rows[0][0]}" if len(rows) == 1 else None
 
         async def authorize(request):
-            """按宿主注入的上下文核对目标，避免新线程拿到其他仓库的评论。"""
+            """根据应用注入的上下文核对目标仓库，防止另一个线程读取其他仓库的评论。"""
             if request.runtime.context != "acme/reviews/pr-42":
                 raise PermissionError("access denied")
 
         builder = StateGraph(MessagesState)
-        # 本轮评审的三个动作各执行一次。下一轮有意重复时由宿主提供新的轮次键。
+        # 本轮审查中的三个动作各做一次。下一轮若要重复相同动作，应用会提供新的轮次键。
         options = {}
         if business:
             options = dict(
@@ -88,7 +88,7 @@ async def worker(folder: Path, restart: bool, business: bool) -> None:
 
 
 def demo(mode: str) -> None:
-    """比对两次进程退出后的外部服务记录。表内没有去重约束。"""
+    """服务表允许重复写入。对照两个进程退出后的服务记录，才能发现是否多发了评论或通知。"""
     with TemporaryDirectory() as directory:
         for phase, code, expected in [
             ("start", CRASH, ["read", "comment"]),

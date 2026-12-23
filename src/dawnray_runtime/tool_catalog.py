@@ -1,4 +1,4 @@
-"""工具与操作的不可变定义。模型、授权、执行绑定及管理输出共用同一身份。"""
+"""工具定义把模型可选的操作和实际执行的处理器关联起来。任务可以缩小可用范围，但不能改写已登记的规则。"""
 
 from __future__ import annotations
 
@@ -13,17 +13,22 @@ type ToolRecovery = Literal["safe_retry", "block_unknown"]
 
 
 class ToolCatalogError(ValueError):
-    """目录、绑定与 Schema 执行的可定位错误，不携带调用参数或资源凭据。"""
+    """指明哪个工具在检查目录、处理器或参数约束时出错。错误中不包含调用参数或资源凭据。"""
 
     def __init__(self, reference: str, code: str, message: str) -> None:
-        """维护输出使用稳定引用和错误码，启动异常保留可读原因。"""
+        """用稳定的工具标识和错误码方便程序定位问题，同时保留便于阅读的启动错误说明。"""
         super().__init__(message)
         self.reference, self.code = reference, code
 
 
 @dataclass(frozen=True, slots=True)
 class ToolOperation:
-    """recovery 定义重试策略，delegatable 控制子任务可见性。权限范围、资源和风险字段提供操作描述。"""
+    """为每项操作指定恢复和委派策略，让同一个工具能分别处理读取和写入。
+
+    recovery 默认为 block_unknown，结果未知时先暂停。只有允许安全重复的操作才应选用 safe_retry。
+    delegatable 默认为 True，设为 False 后只有根任务可以使用该操作。权限范围、资源和风险字段
+    描述操作可能影响什么，实际访问权限由应用检查。
+    """
 
     operation_id: str
     effect: str | None = None
@@ -51,13 +56,13 @@ class ToolOperation:
 
     @property
     def retry_safe(self) -> bool:
-        """声明该操作是否允许自动重试。恢复时还须核对原计划和当前可用范围。"""
+        """当前定义是否允许自动重试。恢复时还要核对原计划和任务现在能使用的操作。"""
         return self.recovery == "safe_retry"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolSpec:
-    """领域持有的唯一工具定义。JSON 文本防止共享嵌套字典被调用方改写。"""
+    """用 JSON 文本保存工具的参数定义，避免调用方通过共享的嵌套字典修改已登记的约束。"""
 
     tool_ref: str
     description: str
@@ -69,7 +74,7 @@ class ToolSpec:
     lifecycle: Literal["draft", "active", "deprecated", "retired"] = "active"
 
     def __post_init__(self) -> None:
-        """核对稳定身份、策略闭包与参数对象。具体参数约束由工具目录校验。"""
+        """检查工具标识、参数对象和操作选择字段是否一致。具体字段的取值约束由工具目录检查。"""
         for text in (self.tool_ref, self.description):
             if not isinstance(text, str) or not text.strip() or text != text.strip():
                 raise ValueError("工具身份及说明必须明确")
@@ -105,16 +110,16 @@ class ToolSpec:
 
     @property
     def parameters(self) -> dict[str, object]:
-        """返回独立参数视图，修改视图不会修改已登记的定义。"""
+        """每次返回一份独立的参数定义，调用方修改它不会影响已登记的工具。"""
         return read_json_object(self.parameters_json)
 
     @property
     def lifecycle_allows_calls(self) -> bool:
-        """仅表示定义生命周期允许派发，授权、资源和操作范围仍须分别核对。"""
+        """判断工具当前是否允许执行。能否访问资源或使用某项操作，还须单独检查。"""
         return self.lifecycle in {"active", "deprecated"}
 
     def for_operations(self, *operation_ids: str) -> ToolSpec:
-        """按登记顺序选取操作，同时收窄模型可见的枚举值。"""
+        """按登记顺序选出可用操作，同时收窄模型看到的枚举，避免模型继续选择已移除的操作。"""
         operations = tuple(op for op in self.operations if op.operation_id in operation_ids)
         if not operations or len(operations) != len(operation_ids):
             raise ValueError("须选择一个或多个互不重复的已登记操作")
@@ -126,7 +131,7 @@ class ToolSpec:
         return replace(self, operations=operations, parameters_json=dumps_canonical_json(parameters))
 
     def accepts(self, offered: ToolSpec) -> bool:
-        """核对工具身份、生命周期、参数和操作策略，允许选取已登记操作的子集。"""
+        """允许从已登记的操作中选取一部分，但工具标识、生命周期、参数约束和所选操作的策略必须保持一致。"""
         if (not self.lifecycle_allows_calls or not offered.lifecycle_allows_calls
                 or self.tool_ref != offered.tool_ref or self.selector != offered.selector):
             return False
@@ -138,7 +143,7 @@ class ToolSpec:
         return subset.parameters_json == offered.parameters_json
 
     def select(self, offered: ToolSpec, *, child: bool) -> ToolSpec | None:
-        """先比对已登记的操作和参数约束，再从子任务范围中移除不可委派的操作。"""
+        """先确认定义与登记内容一致，再为子任务排除不能委派的操作。"""
         if not self.accepts(offered):
             return None
         if not child:
@@ -147,18 +152,18 @@ class ToolSpec:
         return offered.for_operations(*allowed) if allowed else None
 
     def selected_operation(self, arguments: Mapping[str, object]) -> ToolOperation | None:
-        """精确选择当前调用操作，未知选择不能借用其他操作的策略。"""
+        """根据本次参数确定要执行的操作。无法识别选择值时不能套用其他操作的策略。"""
         selected = arguments.get(self.selector) if self.selector is not None else self.operations[0].operation_id
         return next((operation for operation in self.operations if operation.operation_id == selected), None)
 
     def retry_safe(self, arguments_json: str, *, operation_id: str | None = None) -> bool:
-        """恢复时须匹配原计划的操作，其他操作不能借出重试许可。"""
+        """只有匹配原计划的操作才能重试，避免同一工具中可重复的读取意外放宽写入限制。"""
         operation = self.selected_operation(read_json_object(arguments_json))
         return (self.lifecycle_allows_calls and operation is not None and operation.retry_safe
                 and (operation_id is None or operation.operation_id == operation_id))
 
     def model_definition(self) -> ToolDefinition:
-        """模型协议只投影名称、说明和参数，管理策略不作为模型输入。"""
+        """只向模型提供工具名、说明和参数。执行策略留给应用和引擎处理。"""
         return ToolDefinition(
             tool_ref=self.tool_ref, description=self.description, parameters_json=self.parameters_json,
         )
@@ -169,14 +174,14 @@ def define_tool(
     parameters: object, operations: tuple[ToolOperation, ...] = (ToolOperation("execute"),),
     selector: str | None = None,
 ) -> ToolSpec:
-    """把领域 Schema 序列化一次，单操作工具不额外增加模型参数。"""
+    """将应用提供的 Schema 编码一次。工具只有一种操作时，无需让模型多传一个选择字段。"""
     return ToolSpec(tool_ref=tool_ref, description=description, owner=owner, category=category,
         parameters_json=dumps_canonical_json(parameters), operations=operations, selector=selector)
 
 
 @dataclass(frozen=True, slots=True)
 class ToolArgumentIssue:
-    """一次可修正的字段诊断，只含合同事实与 JSON 类型。"""
+    """描述一个可以由模型修正的字段错误，只包含约束和实际的 JSON 类型。"""
 
     path: tuple[str | int, ...]
     rule: str
@@ -185,28 +190,28 @@ class ToolArgumentIssue:
     bounds: tuple[tuple[str, int | float], ...]
 
     def document(self) -> dict[str, JsonValue]:
-        """输出字段诊断，不包含用户输入的原值。"""
+        """告知调用方哪个字段不合要求，省略用户传入的原值。"""
         return {"path": list(self.path), "rule": self.rule, "actual_type": self.actual_type,
                 "expected_types": list(self.expected_types), "bounds": dict(self.bounds)}
 
 
 class ToolCatalogPort(Protocol):
-    """执行核心消费已编译目录，不依赖 Schema 库或具体业务模块。"""
+    """引擎通过此接口查询和校验工具，因此应用可以自行选择 Schema 库或实现更复杂的参数规则。"""
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
-        """按确定顺序返回不可变定义。"""
+        """按固定顺序返回不可变的工具定义，保证重建请求时模型看到的排列一致。"""
 
     def get(self, tool_ref: str) -> ToolSpec:
-        """读取实际登记的定义，未知引用失败。"""
+        """返回已登记的工具定义。标识不存在时直接报错，避免匹配到其他工具。"""
 
     async def argument_issues(self, tool_ref: str, arguments_json: str) -> tuple[ToolArgumentIssue, ...]:
-        """按冻结策略核参数。返回有界字段诊断，合同执行失败抛 ToolCatalogError。"""
+        """按登记时的规则检查参数。可修正的输入错误只返回有限的字段说明，规则本身无法执行时抛出 ToolCatalogError。"""
 
 
 @dataclass(frozen=True, slots=True)
 class ToolBinding[Context, Call, Result]:
-    """绑定处理器及可选的当前输入校验。两者都属于本次执行上下文，不进入快照。"""
+    """将工具绑定到处理器和可选的输入校验器。恢复时由应用重新提供这些函数，快照只保存数据。"""
 
     tool_ref: str
     execute: Callable[[Context, Call], Awaitable[Result]]
@@ -214,7 +219,7 @@ class ToolBinding[Context, Call, Result]:
 
 
 def validate_tool_bindings(declared_references: Iterable[str], references: Iterable[str]) -> None:
-    """运行装配和维护验证共用绑定闭包检查，不允许缺失、多余或重复处理器。"""
+    """启动和维护时都要确认每个工具恰好有一个处理器，且没有处理器指向未登记的工具。"""
     bound: set[str] = set()
     for reference in references:
         if reference in bound:

@@ -1,4 +1,4 @@
-"""静态检查日志超出输入上限后，智能体按页读回末尾的检查摘要。"""
+"""静态检查日志太长，无法放进一次模型请求。让智能体根据索引只读回末尾的检查摘要。"""
 
 import asyncio
 import json
@@ -20,16 +20,16 @@ LOG = define_tool(
 
 
 class LintLogs(LocalTools):
-    """在内存中生成超出请求容量的合成日志。"""
+    """在内存中生成一份超过请求上限的日志，让引擎实际触发折叠。"""
 
     async def execute(self, job: RuntimeJob, call: ToolCall) -> ToolResult:
-        """返回完整日志，交由引擎决定如何折叠。"""
+        """先返回完整日志。保留原文后，即使模型只看到索引，仍可按页读取。"""
         lines = (f"Checked module_{i}.py\n" for i in range(FILE_COUNT))
         return ToolResult("".join(lines) + summary("lint"))
 
 
 def respond(request: ModelRequest) -> ModelTurn:
-    """从折叠回执取得实际索引与字符数，按字符位置请求最后一页。"""
+    """从索引中取出消息位置和原文字符数，计算最后一页从哪个字符开始。"""
     latest = request.messages[-1]
     if latest.role is MessageRole.USER:
         return turn(call("lint-log", "read_log"))

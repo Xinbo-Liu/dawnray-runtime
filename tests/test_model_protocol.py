@@ -1,4 +1,4 @@
-"""验证原生多轮批次关联、续接隔离及持久消息的恢复语义。"""
+"""从快照恢复多轮对话，确认工具结果仍能与原调用配对，模型私有状态也只交给对应的适配器。"""
 
 import asyncio
 import unittest
@@ -32,7 +32,7 @@ def restored_messages(messages: tuple[ModelMessage, ...]) -> tuple[ModelMessage,
 
 class ModelProtocolTests(unittest.TestCase):
     def test_two_tool_results_resume_the_same_assistant_batch_in_return_order(self) -> None:
-        """并行工具可按完成顺序返回，调用身份继续关联到原助手轮。"""
+        """并行工具可以按完成顺序返回。每条回执都应按调用编号对应到原来的助手消息。"""
         calls = (
             ToolCall(call_ref="call_a", tool_ref="knowledge.read", arguments_json='{"source_ref":"A"}'),
             ToolCall(call_ref="call_b", tool_ref="knowledge.read", arguments_json='{"source_ref":"B"}'),
@@ -49,7 +49,7 @@ class ModelProtocolTests(unittest.TestCase):
         self.assertEqual(tuple(message.tool_call_ref for message in request.messages[-2:]), ("call_b", "call_a"))
 
     def test_result_cannot_replace_another_call_or_tool(self) -> None:
-        """来源结果不能被拼接到错误工具或另一调用。"""
+        """即使结果内容有效，也不能把它配给其他工具或另一次调用。"""
         for result_ref, result_tool in (("call_missing", "knowledge.read"), ("call_a", "calculator.compute")):
             with (
                 self.subTest(result_ref=result_ref, result_tool=result_tool),
@@ -63,7 +63,7 @@ class ModelProtocolTests(unittest.TestCase):
                 ))
 
     def test_partially_completed_batch_cannot_start_another_model_turn(self) -> None:
-        """崩溃后只保存一个工具结果时，必须补齐原批次再续接模型。"""
+        """若退出前只保存了一个工具结果，恢复时必须先补齐同一批的其他回执，才能再次请求模型。"""
         with self.assertRaisesRegex(ValueError, "收齐"):
             ModelRequest(trace_id="trace_fixture", messages=(
                 ModelMessage(role=MessageRole.ASSISTANT, tool_calls=(
@@ -75,7 +75,7 @@ class ModelProtocolTests(unittest.TestCase):
             ))
 
     def test_model_continuation_survives_private_storage_and_stays_out_of_representation(self) -> None:
-        """适配器私有续接状态可回放，常规诊断不会显示其内容。"""
+        """恢复时要把接续对话所需的私有状态交回适配器，常规诊断中不能显示这些内容。"""
         turn = ModelTurn(message=ModelMessage(role=MessageRole.ASSISTANT, content_text="回答",
                                              continuation_state='{"private_token":"internal-fixture"}'),
                          usage=ModelUsage(input_tokens=120, output_tokens=8))
@@ -127,7 +127,7 @@ class ModelOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed, ["content", "content"])
 
     async def test_observer_failure_does_not_swallow_cancellation(self) -> None:
-        """观测失败可以忽略，取消必须在交付下一段正文前传回。"""
+        """观测回调的普通异常可以忽略。若收到取消请求，就要在返回下一段正文前把取消传给调用方。"""
         received: list[str] = []
 
         async def receive(text: str) -> None:
@@ -147,7 +147,7 @@ class ModelOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(received, ["第一段"])
 
     async def test_receiver_propagates_original_error_across_nested_calls(self) -> None:
-        """嵌套转发不能多包一层异常，让宿主丢失原失败的身份。"""
+        """多层转发时只包装一次异常，应用最终才能收到原来的异常对象。"""
         failure = ConnectionError("receiver unavailable")
 
         async def receive(text: str) -> None:

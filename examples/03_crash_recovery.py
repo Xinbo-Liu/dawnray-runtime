@@ -1,4 +1,4 @@
-"""读完第二项 CI 检查后模拟进程退出，再由新进程接手同一次 PR 审查。"""
+"""在第二项 CI 检查读完、结果尚未保存时退出进程，比较两种策略如何从同一处中断恢复。"""
 
 import asyncio
 import json
@@ -30,13 +30,13 @@ INTERRUPTED_CHECK = "tests"
 
 @dataclass
 class FileJournal:
-    """每次只有一个进程在写入，完整写入临时文件后再替换上一次快照。"""
+    """两个进程先后写入。先把新快照完整写入临时文件，再替换旧文件，避免留下半份快照。"""
 
     path: Path
 
     async def save(self, snapshot: RuntimeSnapshot, event: RuntimeEvent, *,
                    expected: RuntimeSnapshot | None = None) -> None:
-        """在引擎继续执行前保存当前进度。"""
+        """等当前进度写入文件后再让引擎继续，重启时才能看到中断前的最后一次提交。"""
         if self.path.exists() and loads_snapshot(self.path.read_text(encoding="utf-8")) != expected:
             raise ValueError("journal_stale_writer")
         staged = self.path.with_suffix(".tmp")
@@ -45,7 +45,7 @@ class FileJournal:
 
 
 def plan(request: ModelRequest) -> ModelTurn:
-    """同一轮请求全部检查，下一轮汇总工具返回的结果。"""
+    """把全部检查放在同一轮中请求，下一轮再汇总结果，便于观察批次中途退出后的进度。"""
     replies = [m.content_text for m in request.messages if m.role is MessageRole.TOOL]
     if replies:
         return turn(answer=" | ".join(replies))
@@ -53,15 +53,15 @@ def plan(request: ModelRequest) -> ModelTurn:
 
 
 class InterruptingReader(CheckReader):
-    """记录本进程实际读取的检查，首次运行时在返回测试结果前退出。"""
+    """记录当前进程实际读取了哪些检查，以便区分复用上次结果和重新读取。"""
 
     def __init__(self, policy: ToolRecovery) -> None:
-        """两种策略在相同位置中断，用来对比恢复后实际执行的调用。"""
+        """两种策略都在同一处中断，恢复时读取次数的差异才有可比性。"""
         super().__init__(policy)
         self.reads: list[str] = []
 
     async def execute(self, job: RuntimeJob, call: ToolCall) -> ToolResult:
-        """检查已经读完时，引擎的快照中仍然只有这次调用的开始记录。"""
+        """先读完检查再中断。此时工具已经有了结果，磁盘上的快照却只记录了调用开始。"""
         check = json.loads(call.arguments_json)["check"]
         record = job.record_for(call)
         self.reads.append(check)
@@ -74,7 +74,7 @@ class InterruptingReader(CheckReader):
 
 
 def worker(path: Path, policy: ToolRecovery) -> None:
-    """恢复时先检查磁盘中的记录，再核对新进程实际执行的操作和最终结果。"""
+    """先核对磁盘上每项调用的状态，再比较新进程读取了哪些检查、最终返回了什么结果。"""
     checks = list(CHECKS)
     index = checks.index(INTERRUPTED_CHECK)
     if path.exists():
@@ -97,7 +97,7 @@ def worker(path: Path, policy: ToolRecovery) -> None:
     root = result.job(result.root_ref)
     expected: tuple[JobStatus, int, str | None, list[str]]
     if policy == "safe_retry":
-        # 已保存的结果直接复用，重试中断的那一项后继续读取剩余检查。
+        # 直接复用前面已保存的结果。从中断的那一项开始重读，随后完成剩余检查。
         expected = (JobStatus.COMPLETED, len(checks) + 1, None, checks[index:])
         if root.messages[-1].content_text != " | ".join(map(summary, checks)):
             raise RuntimeError("The review is missing a saved or resumed check")

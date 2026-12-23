@@ -1,4 +1,4 @@
-"""评论提交后立即终止进程。用同一个不去重的模拟服务对比三种恢复方式。"""
+"""服务保存评论后立即退出工作进程。在允许重复写入的同一个模拟服务上，对照三种恢复方式。"""
 
 import asyncio
 import os
@@ -18,18 +18,18 @@ KEY = "review-42:tests"
 
 
 def counts(db: sqlite3.Connection) -> tuple[int, int]:
-    """独立统计服务收到的评论和通知，不使用运行时记录推测外部结果。"""
+    """直接统计服务里的评论和通知。运行时的调用次数无法说明服务实际写入了几次。"""
     comments, notifications = db.execute(
         "SELECT (SELECT count(*) FROM comments), (SELECT count(*) FROM notifications)").fetchone()
     return comments, notifications
 
 
 async def review(db: sqlite3.Connection, journal: Path, mode: str, crash: bool) -> None:
-    """按相同顺序发布摘要、通知审查人。服务支持回查标识，但允许重复写入。"""
+    """先发布摘要，再通知审查人。服务支持按标识查询，但不会自动拦截重复写入。"""
     body = summary("tests")
 
     async def post(ref: str) -> str:
-        """先完成服务端事务，再模拟客户端丢失回复。"""
+        """等服务端提交事务后再中断，确保丢失的只是客户端应当收到的回复。"""
         with db:
             comment = db.execute("INSERT INTO comments(ref, body) VALUES (?, ?)", (ref, body)).lastrowid
         if crash:
@@ -38,7 +38,7 @@ async def review(db: sqlite3.Connection, journal: Path, mode: str, crash: bool) 
         return str(comment)
 
     async def lookup(ref: str) -> str | None:
-        """只采信唯一且内容匹配的评论，未找到或有歧义时保持未知。"""
+        """只有一条评论与标识匹配且正文相同时才返回编号。查不到或有多条匹配时都需要继续核实。"""
         matches = db.execute("SELECT id, body FROM comments WHERE ref=?", (ref,)).fetchall()
         if len(matches) != 1 or matches[0][1] != body:
             return None
@@ -74,13 +74,13 @@ async def review(db: sqlite3.Connection, journal: Path, mode: str, crash: bool) 
 
 
 def worker(directory: Path, mode: str, crash: bool) -> None:
-    """每次启动重新打开服务数据库，Dawnray 日志使用独立文件。"""
+    """两个进程分别重新连接同一服务数据库。Dawnray 用另一个文件保存进度，避免混用两边的记录。"""
     with closing(sqlite3.connect(directory / "service.db")) as db:
         asyncio.run(review(db, directory / "journal.db", mode, crash))
 
 
 def compare(mode: str, expected_comments: int) -> None:
-    """核对中断时的实际写入数、重启后的评论数和通知所引用的评论。"""
+    """三种方式都可能只通知一次。还要核对中断前后的评论总数和通知中的编号，才能看出重复写入。"""
     print(f"\n[{mode}]", flush=True)
     with TemporaryDirectory() as temp:
         directory = Path(temp)

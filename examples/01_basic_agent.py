@@ -1,4 +1,4 @@
-"""只运行一个模型轮次，查看任务状态和保存在快照中的回答。"""
+"""从最小的单轮任务开始，观察模型的回答保存到了快照的什么位置。"""
 
 import asyncio
 import json
@@ -19,13 +19,13 @@ from dawnray_runtime.native_model import (
 
 
 def respond(request: ModelRequest) -> ModelTurn:
-    """脚本模型提取 PR 描述中的首行标题。"""
+    """直接从 PR 描述的首行提取标题，便于核对快照里保存的回答。"""
     answer = request.messages[-1].content_text.splitlines()[0].removeprefix("# ")
     return ModelTurn(message=ModelMessage(role=MessageRole.ASSISTANT, content_text=answer))
 
 
 async def main() -> None:
-    """为单次运行注入脚本模型、内存存储和本地工具。"""
+    """只演示一次运行，用脚本代替模型服务，把进度保存在内存里。"""
     description = "# Preserve line breaks in code blocks\n\nFix Markdown rendering in the preview."
     engine = RuntimeEngine(
         RuntimeConfiguration().start("root", description),

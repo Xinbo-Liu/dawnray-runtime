@@ -1,4 +1,4 @@
-"""用独立 SQLite 现场核对历史可追溯性和过期未决调用的读取边界。"""
+"""用独立的 SQLite 连接核对工具历史，并检查查询过期写入时是否越权或改动了进度。"""
 
 import asyncio
 import json
@@ -15,14 +15,14 @@ from dawnray_runtime import RuntimeEngine
 from dawnray_runtime.context import ModelRequestContext
 from dawnray_runtime.errors import RuntimeBudgetExhausted, RuntimeExecutionInterrupted
 from dawnray_runtime.execution import NotApplied, ToolExecutor, ToolOutcomeUnknown
-from dawnray_runtime.execution_budget import ExecutionBudget, bind_execution_budget
+from dawnray_runtime.execution_budget import ExecutionBudget, bind_execution_budget, execution_window
 from dawnray_runtime.identity import OperationTarget
 from dawnray_runtime.inspection import NativeTarget, inspect_expired, read_tool_history
 from dawnray_runtime.native_model import HostToolObservation
 from dawnray_runtime.snapshot import loads_snapshot
 from dawnray_runtime.sqlite import SQLiteJournal
 from dawnray_runtime.state import JobStatus, RuntimeEvent, ToolResult
-from test_execution_recovery import Authorization, Model, Tools, call, request_payload, snapshot, turn
+from test_execution_recovery import Authorization, Model, Tools, call, handle_group_error, request_payload, snapshot, turn
 
 
 class InspectionTests(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +61,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
         return await read_tool_history(self.path, **(options | kwargs))
 
     async def test_default_receipts_survive_model_turns_and_reopen(self):
-        """两轮工具只提供默认回执。最终快照已清空批次，通过外部收到的执行身份追溯。"""
+        """两轮工具都只返回默认回执。最终快照已清空本批记录，仍应能用服务收到的执行标识找到两轮历史。"""
         sent = []
 
         class Provider(Tools):
@@ -97,7 +97,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(events), history.events)
 
     async def test_long_task_limits_request_logs_without_losing_receipts(self):
-        """先保留含观测和私有续接的完整输入。后续只省略登记正文，仍可回读全部工具回执。"""
+        """首次登记保存包含应用观测和模型私有状态的完整输入。后续即使省略请求正文，仍应能查到全部工具回执。"""
         observation = HostToolObservation("source", "request-only")
         replies = [f"{index} " + "x" * 1024 for index in range(12)]
 
@@ -171,7 +171,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
         state = await self.pending(block=True)
         journal = SQLiteJournal(self.path)
         await journal.load(state.root_ref)
-        # 非工具阻塞没有调用编号，也没有带标记的工具载荷。
+        # 如果任务因工具以外的原因阻塞，事件就没有调用编号，也不带工具事件专用的标记。
         await journal.save(state, RuntimeEvent("job_blocked", state.root_ref), expected=state)
         self.assertEqual([e.kind for e in (await self.history()).events], ["tool_started", "job_blocked"])
         for version, value in ((1, None), (1, " "), (1, b"blob"), (1, "other-key"), (2, None)):
@@ -183,7 +183,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
                 db.execute("UPDATE dawnray_events SET call_ref=? WHERE version=?", (self.target.key, version))
 
     async def test_history_checks_registration_against_the_row_and_the_operation(self):
-        """历史摘要不能逐一复算，仍需核对可独立验证的调用、身份和参数。"""
+        """虽然不能逐条重算历史摘要，仍可以独立检查每次调用的标识、参数和对应关系。"""
         await self.pending(block=True)
         with closing(sqlite3.connect(self.path)) as db:
             raw, = db.execute("SELECT payload_json FROM dawnray_events WHERE version=1").fetchone()
@@ -200,7 +200,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
                         await self.history()
 
     async def test_pending_write_cannot_have_a_final_receipt_in_history(self):
-        """即使只读早期版本，也能用当前单操作排除虚假的完成或核实记录。"""
+        """查询单项操作的早期事件时，仍可用当前快照识别伪造的完成或核实记录。"""
         await self.pending(block=True)
         with closing(sqlite3.connect(self.path)) as db:
             for kind in ("tool_completed", "tool_reconciled"):
@@ -256,7 +256,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event.kind for event in page.events], ["tool_started"])
         self.assertFalse(page.has_gap)
         self.assertEqual(page.through, 2)
-        # 非文本类型不能与合法扩展混同，即使它不匹配任何工具事件名。
+        # 事件名必须是文本。不能把其他类型的值当成尚未识别的扩展事件直接跳过。
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE dawnray_events SET kind=CAST(kind AS BLOB) WHERE version=1")
         with self.assertRaisesRegex(RuntimeExecutionInterrupted, "journal_read_failed"):
@@ -408,7 +408,7 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before, self.stored())
 
     async def test_callback_return_cannot_override_cancellation(self):
-        """宿主回调捕获取消并返回后，不能继续访问服务或交付已取得的结果。"""
+        """即使应用回调捕获取消后正常返回，查询也必须停止，不能再访问服务或返回已经取得的结果。"""
         state = await self.pending()
         before = self.stored()
         for phase in ("authorize", "lookup", "history"):
@@ -435,6 +435,96 @@ class InspectionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await task
         self.lookup.assert_not_called()
+        self.assertEqual(self.stored(), before)
+
+    async def test_ready_authorization_cannot_start_a_query_after_cancellation(self):
+        """授权刚就绪时入口收到取消。即使授权任务先恢复，也不能开始读取日志或访问服务。"""
+        state = await self.pending(block=True)
+        before = self.stored()
+        for action in ("history", "inspect", "recover"):
+            ready, release = asyncio.Event(), asyncio.Event()
+            self.lookup.reset_mock()
+            checks = 0
+
+            async def authorize():
+                nonlocal checks
+                checks += 1
+                if checks == (1 if action == "history" else 2):
+                    ready.set()
+                    await release.wait()
+
+            with self.subTest(action=action), patch("dawnray_runtime.inspection.time", return_value=state.deadline_unix):
+                if action == "history":
+                    operation = self.history(authorize=authorize)
+                elif action == "inspect":
+                    operation = self.inspect(authorize=authorize)
+                else:
+                    operation = self.execute(authorize=authorize, reconcile=self.lookup)
+                task = asyncio.create_task(operation)
+                await asyncio.wait_for(ready.wait(), timeout=2)
+                with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+                    release.set()
+                    self.assertTrue(task.cancel("shutdown"))
+                    with self.assertRaises(asyncio.CancelledError) as caught:
+                        await task
+                    self.assertEqual(caught.exception.args, ("shutdown",))
+                    connect.assert_not_called()
+                self.lookup.assert_not_awaited()
+                self.assertEqual(self.stored(), before)
+                self.invoke.assert_awaited_once()
+
+    async def test_cancelling_a_busy_history_read_stops_the_retry(self):
+        """锁刚释放时取消查询，不应为重试再开一个连接。"""
+        await self.pending()
+        before = self.stored()
+        busy, retry = asyncio.Event(), asyncio.Event()
+
+        async def backoff(_):
+            busy.set()
+            await retry.wait()
+
+        with closing(sqlite3.connect(self.path)) as owner:
+            owner.execute("BEGIN EXCLUSIVE")
+            with patch("asyncio.sleep", backoff), patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+                task = asyncio.create_task(self.history())
+                await asyncio.wait_for(busy.wait(), timeout=2)
+                owner.rollback()
+                retry.set()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                connect.assert_called_once()
+        self.assertEqual(self.stored(), before)
+
+    async def test_query_cancellation_is_independent_of_handled_group_errors(self):
+        """只按查询入口收到的取消停止访问。调用方和授权回调都可以处理自己的任务组异常。"""
+        state = await self.pending()
+        before = self.stored()
+        entered = asyncio.Event()
+
+        async def authorize():
+            if not entered.is_set():
+                entered.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    return None
+
+        async def query():
+            await handle_group_error()
+            return await self.inspect(authorize=authorize)
+
+        with patch("dawnray_runtime.inspection.time", return_value=state.deadline_unix):
+            await self.inspect(authorize=handle_group_error)
+            self.lookup.assert_awaited_once()
+            async with execution_window(5):
+                task = asyncio.create_task(query())
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                task.cancel("stop")
+                with self.assertRaises(asyncio.CancelledError) as caught:
+                    await task
+                self.assertEqual(caught.exception.args, ("stop",))
+        self.lookup.assert_awaited_once()
         self.assertEqual(self.stored(), before)
 
     async def test_wal_reader_does_not_pin_a_snapshot_during_lookup(self):

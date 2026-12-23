@@ -157,7 +157,9 @@ The program prints `tests: 128 passed`, the test result in the local data. `Allo
 
 A snapshot contains the messages, tool calls and usage counters. Save it when accepting a job if you need a durable record before execution begins. The engine calls `journal.save(snapshot, event, expected=previous)` as the job progresses.
 
-Inside `save`, encode the snapshot with `dumps_snapshot`. In a single transaction, check writer ownership and the expected prior state, then commit the snapshot and event together. Reject a stale predecessor even when the caller reuses the same journal instance. Return only after the commit succeeds.
+Inside `save`, encode the snapshot with `dumps_snapshot`. In a single transaction, check writer ownership and the expected prior state, then commit the snapshot and event together. Reject a stale predecessor even when the caller reuses the same journal instance. The engine treats a normal return from `save` as confirmation, even if the journal handled an error in another request. Return only after the commit succeeds. Propagate any error that leaves the commit in doubt.
+
+If a custom `save` receives `asyncio.CancelledError`, keep cleanup bounded and re-raise the original exception, even if the transaction has committed. `reconcile_call` awaits the save task directly. If the driver catches cancellation and returns normally, the application may receive an updated snapshot and continue after a stop request. Wait for pending writes to finish and reload the journal to confirm the outcome.
 
 ### Load progress
 
@@ -192,25 +194,86 @@ assert restored == state
 
 If the journal already contains `tests: 128 passed`, the new worker reuses that result. If the journal only shows that `read_check` started, Dawnray decides whether it can read the check again.
 
-An uncertain call whose original plan forbids retries blocks without a live lookup of the tool. A retry requires permission from both the original and current policies, current access, time and call budget. The following cases apply to tool calls.
+If you reopen an expired operation with a registered attempt but no receipt, use [read-only inspection](#inspect-an-expired-tool-call). A job may still show `running` if the last save was interrupted. Reopening it does not add a `job_blocked` event.
+
+While time remains, a call whose original plan forbids retries blocks without a live tool lookup. A retry requires permission from both the original and current policies, current access and enough time and attempts.
 
 | Situation                                             | Recovery behavior                                                                                                                                                              |
 |-------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | A call started but the result is unknown              | By default, Dawnray marks the job `blocked` with reason `tool_result_unknown`. Later calls in the same turn stay pending.                                                      |
 | The service accepted a request but the reply was lost | A tool can send `job.record_for(call).reference` to the service for lookup or deduplication. This ID stays the same across retries. Each attempt has a distinct `attempt_ref`. |
-| A child job encounters a connection error             | If the outcome is unknown, `run()` passes the error to the caller. The parent can wait with `agent.wait` or check progress with `agent.read`.                                  |
+| A child job encounters a connection error             | If the outcome is unknown and time remains, `run()` propagates the error. The parent can wait with `agent.wait` or check progress with `agent.read`.                           |
 | The journal saved a `blocked` state                   | Reloading returns that state. If a parent finishes first, children with unresolved calls retain the reason they stopped.                                                       |
 | A save is unconfirmed or a worker loses ownership     | `RuntimeExecutionInterrupted` stops the run. The reason for an unconfirmed save is `journal_commit_unknown`.                                                                   |
 
-If a child is independently cancelled before it starts or while it runs, `run()` raises `asyncio.CancelledError`. This applies whether the parent waits for a result or checks progress. Read the latest committed snapshot before deciding how to resume. When the parent finishes normally, the engine closes its remaining children as part of that transition.
+### Cancellation and nested calls
 
-Cancellation during a save also raises `asyncio.CancelledError`. Requests already sent to external services can still take effect.
+To stop the whole run, cancel the task awaiting `run()`. A deadline or loss of write access also stops dispatch across the tree. Even if authorization has just succeeded, a nested call must still belong to an active run and an open branch. An independent task cannot dispatch after its originating run exits, even if the same engine starts another run.
+
+An active child can stop dispatch across the tree even if the parent never calls `agent.wait`. This happens when the child propagates `RuntimeExecutionInterrupted` (even when grouped with a cancellation), a runtime timeout or a group containing only runtime timeouts. Unless other interruptions need to be combined, `run()` propagates the original exception or group. An ordinary child error ends only that branch if it has no call awaiting verification. If the callback handles the error and returns on time, other branches can continue.
+
+For example, an approval lookup may time out after the engine registers a model request or a tool call. If the timeout must leave the worker, the engine stops dispatch before using the remaining time to record that the request was never sent. Even a branch that just passed its access check cannot send a request during that save. Reload the journal. If no write needs verification and time and attempts remain, the application can resume. Other branches may have recorded only the start of an attempt. Check their outcomes individually.
+
+Once the journal confirms that a branch has closed, that branch and its descendants stop. Other branches can continue immediately. If a nested call was waiting for a separate journal to confirm a tool receipt or the result of `reconcile_call`, check that journal separately. A late confirmation failure does not change the error that the root job reports for a later, independent failure.
+
+**If the application cancels `run()`, it receives only the first `asyncio.CancelledError` delivered to the entry point.** A later storage error neither replaces the cancellation nor appears in its notes. The engine decides whether to finalize expired work before it tells the workers to stop.
+
+- **Cancellation comes first.** The engine skips deadline finalization even if the deadline passes during cleanup. The last event may be `tool_started`. If the engine first observes both signals together, cancellation takes precedence unless the run or its caller has already confirmed expiry.
+- **The run or its caller has already confirmed expiry.** The engine continues to [check and record unresolved calls](#when-the-run-reaches-its-deadline). Cancellation during worker cleanup, lock acquisition or commit confirmation leaves that decision and the original time limit in place. It cannot trigger another save of the same attempt. The caller may have to wait for finalization to finish.
+
+Requests and transactions already in flight can still take effect. Before transferring write access, wait for the original worker to exit and for background writes to settle. Reload each journal separately. Resume with a new engine if a commit went unconfirmed or the original worker lost write access.
+
+If you cancel an active child separately, `run()` stops dispatch and propagates cancellation once it observes it. Other jobs can still dispatch before then. When a task group forwards cancellation or several requests overlap, `asyncio` may omit the message. Record the reason when requesting cancellation if you need it. The message has no bearing on finalization.
+
+If an authorization, tool or verification callback receives `asyncio.CancelledError`, keep cleanup bounded and re-raise the original exception. When a branch closes and the run then exits, the engine sends just one cancellation to each affected worker so it can release resources such as connections. Once the runtime forwards cancellation to an authorization or lookup callback, the callback's deadline cannot interrupt cleanup again. Join tasks you create before leaving the callback, including any you protect with `asyncio.shield`. Check the outcomes of tasks you cancel yourself or leave running in the background.
+
+Cancelling the task awaiting `read_tool_history`, `inspect_expired` or `reconcile_call` prevents further reads, retries and service lookups, even if authorization just completed. A read already submitted to a worker thread can finish. The runtime discards late results. If the outer run stops during verification, the executor ignores late receipts and `NotApplied()`. If the operation still has time left and the reloaded journal lacks a receipt, verify it again under the same identity.
+
+`ToolExecutor` checks access in separate tasks before reading the journal and before delivering a result. The read-only APIs and `reconcile_call` also run authorization and lookup in a separate task. When evidence needs saving, `reconcile_call` checks the original deadline and directly awaits the save task. This keeps task group errors handled by a callback or driver from altering the caller's cancellation state. Scheduling time counts toward the deadline. Tasks inherit the context at creation. Assigning a new value to a `ContextVar` changes its binding only in the current context.
+
+The engine combines only interruptions that affect recovery from the same shutdown. Once a callback handles a local error and returns within its deadline, that error has no effect on later calls. An unconfirmed commit takes precedence over a write conflict, followed by a finalization timeout and then an unknown tool outcome.
+
+For example, an outer worker may lose write access while an inner operation saves a tool receipt or verification result. If the wait for confirmation is cancelled and the cancellation escapes the callback, `run()` reports `journal_commit_unknown` with `journal_stale_writer` in an exception note. This applies when awaiting directly, using a task group or re-raising a cancellation returned by `gather`. Stop writing to the contested journal. Once the writers have stopped and pending transactions have settled, transfer ownership and reload both journals.
+
+### When the run reaches its deadline
+
+The snapshot stores the operation deadline. Each run converts the time left into a monotonic time limit and uses the earlier of that limit and the caller's deadline. The run stops when its time runs out even if the system clock lags. While time remains, the root job propagates ordinary tool errors such as a service `TimeoutError`.
+
+Nested calls that inherit the same deadline share a timer. **When a callback misses its deadline, the earliest runtime timeout in that callback determines the timeout reason.** For example, an access check awaits a history query in another task. The query times out first, then the access check expires while that task releases its connection. The caller still receives `inspection_timeout`. If the callback handles the timeout and returns on time, later calls are unaffected. A service's own `TimeoutError` and exhausted quotas follow separate rules.
+
+If an inner save fails or the wait for confirmation is interrupted, the callback can still handle the interruption within its deadline. Once that callback expires, each active run on the call path stops dispatch. Other branches cannot send new requests while cleanup is in progress. A branch that has already closed remains responsible for checking its own commits. If only the wait in `reconcile_call` expires, the caller still receives the original timeout. Reload the journal to find out whether the transaction committed.
+
+The run deadline includes the final commit. If the journal confirms a tool receipt or final answer after the deadline, `run()` reports a timeout and keeps the confirmed result. Reload the completed snapshot to use that result without sending another request.
+
+The run deadline still applies while a tool cleans up after its own timeout. Whichever job notices expiry first, `run()` signals the other workers to stop and waits for them to exit before checking the last commit.
+
+If the application has not cancelled `run()`, the engine reports `journal_commit_unknown` when the journal cancels its own wait before confirming a blocked state or groups a storage error with the cancellation of another wait. The transaction may still commit. Wait for pending writes to finish, reload the journal and resume with a new engine. Once `save` returns normally, cancelling the save task alone cannot revoke the confirmation or change why the run stopped.
+
+If the outer deadline arrives while the inner engine cannot confirm a commit of execution progress or a blocked state, the caller also receives `journal_commit_unknown`. The outer engine can still record unresolved calls if it retains ownership of its journal and its last commit was confirmed. If that save times out, the exception carries `deadline_finalization_timeout` in a note.
+
+Within a single job tree, once the commit outcome is known, the engine applies these rules.
+
+- **Only the enclosing limit expired.** A write that cannot be retried safely blocks its job. A retryable call keeps its original registration and its job stays `running` only if all ancestors can continue. The next run checks the current retry policy, access and remaining attempts.
+- **The operation reached its own limit.** If the snapshot has expired or the run has used up the time calculated from it, the engine records all outstanding attempts as blocked, including calls originally marked safe to retry.
+
+A parent waiting in `agent.wait` can remain open while the application verifies the child's write. After the wait, the engine checks that the parent can still run before requesting access to the child's result. An expired parent sends no further authorization request, even if the child has just finished.
+
+If the parent's own write needs verification, its children must stop too. The engine records a separate blocking event for each unresolved call, starting with the deepest children. Once reconciliation returns the parent to `running`, reconcile each blocked child separately to resume that branch.
+
+Each save records the `blocked` status, the `tool_result_unknown` reason and a `job_blocked` event identifying the original attempt. **The tree's one-second finalization budget starts when the last worker exits.** Scheduling, lock acquisition and confirmation of all blocking events share that second. No new save starts once time runs out. Under the lock, the engine skips attempts that already have a receipt or have been superseded. A background transaction can still complete. Custom journals can call `remaining_execution_seconds(transport_timeout)` to bound their own waits. Model calls, tool execution, lookups and retries keep their original deadline.
+
+- `RuntimeBudgetExhausted("deadline_exhausted")` ends the run even if all required saves succeeded. Check the snapshot deadline before resuming.
+- `RuntimeExecutionInterrupted("deadline_finalization_timeout")` means the time for saving blocked states ran out. A synchronous write can block the event loop until it returns. Even if the last write has committed, the engine reports the timeout and keeps the confirmed snapshot.
+- `RuntimeExecutionInterrupted("journal_commit_unknown")` means the outcome of a commit is uncertain. After either a save timeout or an unconfirmed commit, wait for the writer to finish and reload with a new journal.
+- After the operation expires, use [read-only inspection](#inspect-an-expired-tool-call). An interrupted write can leave an unresolved attempt in a running job.
 
 ### Reconcile an unconfirmed write
 
-Verification and the wait for the journal commit share the original deadline. If that wait times out, let the writer finish and reload the latest snapshot. A receipt may already be saved.
+If a worker stopped after `tool_started`, first find out what happened to that attempt. The event records the intent to call the tool. The service may already have applied the write, even if no reply reached the worker.
 
-For [SQLite](sqlite.md), load the latest state with a fresh journal after the previous worker stops. Read `record = state.job(job_ref).blocked_call`. If it is `None`, there is no blocked attempt to verify. Bind the decision to `record.attempt_ref` and look up `record.reference` in the trusted service. Authorization is checked before and after lookup.
+1. **Find the attempt.** Wait for the previous worker and any pending save to finish. With [SQLite](sqlite.md), open a new journal and load the latest snapshot. Reuse a confirmed receipt. For a blocked write, read `record = state.job(job_ref).blocked_call`. If it is `None`, this job has no blocked attempt to reconcile. Check the job state and deadline before resuming.
+2. **Check the service.** While time remains, pass `record.attempt_ref` to `reconcile_call`. In `verify(record)`, use the stable `record.reference` to look up the write. The runtime checks access before and after lookup. An empty search can still mean a delayed write.
+3. **Supply evidence.** `reconcile_call` uses the original deadline for lookup and saving evidence. If only the deadline interrupts the wait for confirmation, the caller receives `deadline_exhausted`. A storage error that leaves the commit unconfirmed or an outer write conflict that cancels the wait results in `journal_commit_unknown`. Wait for the writer and reload the journal. Once the operation expires, use [read-only inspection](#inspect-an-expired-tool-call).
 
 | Evidence returned by `verify`            | What the runtime commits                                                                     |
 |------------------------------------------|----------------------------------------------------------------------------------------------|
@@ -234,11 +297,13 @@ async def settle(state, job_ref, attempt_ref, verify, journal, authorization):
 
 The trusted application matches the service record to the execution reference, then reconstructs the full `ToolResult` using the original tool's rules. Preserve the outcome, result, blocking reason or response context. Use provider data as evidence and keep control of task state in the application. A terminal receipt stops the batch at the same point as in the original run. A rejection cannot confirm a write.
 
-Pass the returned snapshot and the same journal to a new engine. Model-driven tasks still require their model after tool receipts have been saved. Confirmed absence allows one attempt under the existing permissions and limits. A new interruption needs fresh evidence. A closed parent cannot restart a child.
+Pass the returned snapshot and the same journal to a new engine. Model-driven tasks still require their model after tool receipts have been saved. Confirmed absence allows one attempt under the existing permissions and limits. A new interruption needs fresh evidence. A child marked `cancelled` cannot restart. A child blocked on an unknown outcome can be reconciled separately once its parent is `running`.
 
 ### Inspect an expired tool call
 
-Use [read-only inspection](execution.md#inspect-an-expired-write) after the worker stops. A crash can leave an unresolved tool in a running job before it becomes blocked. For a native job, pass the original `ToolCall` and its operation ID in `NativeTarget(root_ref=..., job_ref=..., call=..., operation_id=...)` from `dawnray_runtime.inspection`. Verify the resource and current read permission outside the model. The built-in agent tools are excluded.
+Wait for the worker to stop and pending writes to finish. Once the system clock reaches the snapshot's `deadline_unix`, use [read-only inspection](execution.md#inspect-an-expired-write) even if the job still appears to be running. A crash can prevent the worker from recording the blocked state.
+
+For a native job, pass the original `ToolCall` and its operation ID in `NativeTarget(root_ref=..., job_ref=..., call=..., operation_id=...)` from `dawnray_runtime.inspection`. Verify the resource and current read permission outside the model. The built-in agent tools are excluded.
 
 A pending child call can be checked after its parent closes. Neither job restarts. To read the [history](sqlite.md#tool-events) of one authorized job, supply only the root and job references. A confirmed delivery, registration and provider lookup have different meanings. An event by itself cannot prove that a provider applied a write.
 

@@ -1,4 +1,4 @@
-"""用固定协议样本验证格式边界，防止编解码器同时漂移却仍能往返。"""
+"""用独立的固定样本检查格式。否则编码器和解码器同时改变时，即使能够相互读写，也可能无法读取原快照。"""
 
 import json
 import unittest
@@ -10,7 +10,7 @@ from dawnray_runtime.strict_json import dumps_canonical_json
 
 
 def fixture(name: str) -> str:
-    """读取独立于当前编码器的 v1 数据，包含原生任务及宿主操作。"""
+    """不调用当前编码器，直接读取包含模型任务和应用单项操作的 v1 样本。"""
     return (Path(__file__).parent / "fixtures" / f"{name}.json").read_text(encoding="utf-8")
 
 
@@ -38,7 +38,7 @@ class SnapshotTests(unittest.TestCase):
                         self.assertEqual(record.result.content_text, "posted")
 
     def test_v1_preserves_private_text_and_numeric_types(self):
-        """内嵌 JSON 是原文。规范化只作用于快照外层，不改写续接内容或回执。"""
+        """统一编码只作用于快照外层。内嵌 JSON 必须保留原文，以免改变模型私有状态或工具回执。"""
         envelope = json.loads(fixture("completed"))
         data = envelope["snapshot"]
         job, = data["jobs"]
@@ -73,7 +73,7 @@ class SnapshotTests(unittest.TestCase):
                 loads_snapshot(json.dumps({**envelope, "format_version": version}))
 
     def test_snapshot_rejects_unmatched_history_outside_the_current_batch(self):
-        """已结清历史和非活动任务也必须正确配对，不能等到下一次请求模型才发现。"""
+        """即使任务已经结束，历史调用和回执也必须正确配对。不能等到下次请求模型才发现记录有误。"""
         envelope = json.loads(fixture("native"))
         job = envelope["snapshot"]["jobs"][1]
         job.update(status="completed", outcome_json="{}")
@@ -108,7 +108,7 @@ class SnapshotTests(unittest.TestCase):
                 loads_snapshot(text)
 
     def test_loaded_history_cannot_use_constructor_defaults(self):
-        """仅允许新建任务推导历史边界，读取时必须保留已提交的投影。"""
+        """只有新建任务时才能推算历史消息的范围。恢复时必须沿用已经保存的消息索引。"""
         for field, value in (("required_message_indices", []), ("initial_message_count", 0)):
             envelope = json.loads(fixture("native"))
             envelope["snapshot"]["jobs"][0][field] = value
@@ -126,7 +126,7 @@ class SnapshotTests(unittest.TestCase):
                 loads_snapshot(json.dumps(envelope))
 
     def test_host_state_must_agree_with_the_saved_attempt_and_receipt(self):
-        """单项操作的终态来自同一条回执，未决尝试不能靠改动状态字段变成已完成。"""
+        """单项操作的结束状态必须有对应回执。只改状态字段不能让结果未知的尝试变成已完成。"""
         for name, change in (
             ("pending", {"status": "completed", "outcome_json": "{}"}),
             ("pending", {"status": "blocked", "reason": "tool_calls_exhausted"}),

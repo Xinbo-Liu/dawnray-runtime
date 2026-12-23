@@ -1,4 +1,4 @@
-"""离线示例共用的任务、工具调用和结果展示。"""
+"""为离线示例创建任务、构造模型回复并展示结果，让各示例集中说明自己的恢复场景。"""
 
 import json
 from collections.abc import Callable
@@ -28,12 +28,12 @@ _DEFAULT_LIMITS = RuntimeLimits()
 
 
 def snapshot(goal: str, limits: RuntimeLimits = _DEFAULT_LIMITS, *, timeout: int = 600) -> RuntimeSnapshot:
-    """新任务从一条用户消息开始，恢复时直接使用原快照。"""
+    """新任务从一条用户消息开始。恢复时直接沿用原快照，避免重复添加用户请求。"""
     return RuntimeConfiguration(timeout_seconds=timeout, limits=limits).start("root", goal)
 
 
 def call(reference: str, tool: str, **arguments: object) -> ToolCall:
-    """同一个任务内，工具调用编号跨轮次保持唯一。"""
+    """同一任务内即使换了模型轮次，也要为新调用分配不同的编号。"""
     return ToolCall(call_ref=reference, tool_ref=tool, arguments_json=json.dumps(arguments))
 
 
@@ -48,7 +48,7 @@ async def run_demo(
     tools: LocalTools,
     limits: RuntimeLimits = _DEFAULT_LIMITS,
 ) -> RuntimeSnapshot:
-    """运行一个新任务，输出最终答案和全任务树的实际调用量。"""
+    """运行新任务，输出最终答案，并统计根任务和所有子任务合计调用了多少次模型和工具。"""
     engine = RuntimeEngine(
         snapshot(goal, limits),
         model=ScriptedModel(produce),

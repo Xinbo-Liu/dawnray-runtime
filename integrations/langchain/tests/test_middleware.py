@@ -1,4 +1,4 @@
-"""原生 create_agent、离线模型和真实工具钩子的交叉验证。"""
+"""让离线模型通过 create_agent 的实际工具钩子发起调用，检查中间件能否在中断后找回原结果。"""
 
 import asyncio
 import json
@@ -37,11 +37,11 @@ class Model(FakeMessagesListChatModel):
 
 
 class GuideTests(TestCase):
-    """运行包内工具节点示例，再用文档里的两个工厂构造真实中间件。"""
+    """先运行包内的工具节点示例，再用指南中的两个工厂函数创建中间件，确保各段说明能够配合使用。"""
 
     def test_documented_handoff(self):
         def factory(name, symbol):
-            """在独立的命名空间按顺序运行包内示例，取出该指南定义的工厂。"""
+            """在独立的命名空间中依次执行同一份指南的示例，取出它定义的工厂函数。"""
             path = Path(__file__).resolve().parents[1] / name
             text = path.read_text(encoding="utf-8")
             namespace = {}
@@ -77,13 +77,13 @@ class GuideTests(TestCase):
 
 
 class ReviewState(AgentState):
-    """宿主注入目标仓库，模型只提供评论正文。"""
+    """应用注入目标仓库，模型只提供评论正文。"""
 
     repo: str
 
 
 class IdentityTests(IsolatedAsyncioTestCase):
-    """两个框架入口共用同一组故障、权限和外部操作计数。"""
+    """为节点和中间件设置相同的故障与权限条件，直接比较服务收到的请求次数。"""
 
     def setUp(self):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
@@ -92,7 +92,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
         self.lookup = AsyncMock(return_value=None)
 
     def app(self, entry, ref, *, tenant="red", mode="business", body="ok", checkpoint=True, **overrides):
-        """新建图与当前计划，仅通过同一工具日志接手另一线程的操作。"""
+        """另一个线程使用新图和新计划。两个线程只共用工具日志，以此确认原回执是通过业务键找回的。"""
         @tool(response_format="content_and_artifact")
         async def review(body: str, repo: Annotated[str, InjectedState("repo")]) -> tuple[str, dict]:
             """在当前目标仓库发布评论。"""
@@ -126,7 +126,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
                                  durability="sync" if checkpoint else None)
 
     async def test_checkpoint_inspection_cannot_resume_or_deliver_a_message(self):
-        """从真实失败检查点读取三种身份，节点和中间件都不能执行图或交付附件。"""
+        """从执行失败时保存的真实检查点查询三种身份下的写入。查询期间两个入口都不得运行图或返回附件。"""
         self.post.side_effect = TimeoutError("lost")
         for entry in ("node", "middleware"):
             for mode, keyed in (("thread", False), ("thread", True), ("business", True)):
@@ -169,13 +169,13 @@ class IdentityTests(IsolatedAsyncioTestCase):
                     self.lookup.assert_not_called()
 
     async def test_identity_callback_cannot_switch_checkpoint_during_inspection(self):
-        """即使业务键保持不变，查询前和交付前也必须验证回调返回后的检查点。"""
+        """即使业务键未变，也要检查回调是否改了检查点，否则可能查错操作或向错误的调用方返回结果。"""
         self.post.side_effect = TimeoutError("lost")
         app, message = self.app("node", "original")
         config = {"configurable": {"thread_id": "thread-1"}}
         with self.assertRaises(TimeoutError):
             await app.ainvoke({"messages": [message], "repo": "project"}, config, durability="sync")
-        # 四个授权位置分别在首次读取、服务查询、复读和交付之前。
+        # 分别在首次读取、查询服务、重新读取日志和返回结果前检查权限。
         for change_at, expected_queries in ((2, 0), (4, 1)):
             state = await app.aget_state(config)
             lookup = AsyncMock(return_value="private")
@@ -219,7 +219,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
                 self.assertEqual(len({args.args[-1] for args in self.post.await_args_list}), 5)
 
     async def test_unreadable_business_receipt_never_starts_a_new_operation(self):
-        """沿用同一业务身份读取已完成或未决的损坏记录，核实零派发、零回查、零修改。"""
+        """使用原业务键读取损坏的记录。无论原操作是否完成，都不能调用工具、查询外部服务或改写日志。"""
         for entry in ("node", "middleware"):
             for pending in (False, True):
                 path = self.folder / f"{entry}-{pending}.db"
@@ -243,7 +243,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
                         job.update(status="completed", outcome_json="{}")
                     else:
                         job["calls"][0]["result"]["rejected"] = True
-                    # 单独解码仍合法。新线程不能把被改写的尝试当成未执行，也不能复用错配的回执。
+                    # 只解码快照仍然能成功。新线程还须识别被改动的尝试和错配的回执，以免重发或复用错误结果。
                     changed = json.loads(raw)
                     record = changed["snapshot"]["jobs"][0]["calls"][0]
                     if pending:
@@ -271,7 +271,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
                                              events)
 
     async def test_middleware_cannot_substitute_boolean_for_a_planned_number(self):
-        """Python 的布尔值可与整数相等，图中的 JSON 类型必须原样保留。"""
+        """Python 把布尔值和部分整数视为相等，图恢复操作时仍须区分它们的 JSON 类型。"""
         class ChangeType(AgentMiddleware):
             async def awrap_tool_call(self, request, handler):
                 call = {**request.tool_call, "args": {"value": True}}
@@ -292,7 +292,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
         self.assertFalse(journal.exists())
 
     async def test_identity_and_recovery_selection_cannot_rewrite_the_plan(self):
-        """在适配器调用宿主配置前固定参数，避免执行器首次接收的就是被改写后的请求。"""
+        """在应用回调执行前记住原参数，否则执行器可能从一开始就接收到被改写的请求。"""
         for entry in ("node", "middleware"):
             for option, value in (("scope", "red"), ("key", "post:42"), ("recovery", "block_unknown")):
                 def change(request):
@@ -307,7 +307,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
         self.lookup.assert_not_awaited()
 
     async def test_authorization_cannot_change_the_target_or_the_planned_arguments(self):
-        """复核图状态中的实际目标以及模型可见参数，防止把另一资源的回执存到原键。"""
+        """核对图状态中的目标资源和模型可见的参数，避免把其他资源的回执保存到原键下。"""
         for entry in ("node", "middleware"):
             for field in ("body", "repo", "call"):
                 async def mutate(request):
@@ -326,7 +326,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
         self.lookup.assert_not_awaited()
 
     async def test_authorization_cannot_detach_runtime_from_the_saved_request(self):
-        """授权依据、实际注入状态、调用编号、计划和交给框架的工具必须保持一致。"""
+        """框架实际收到的工具、调用编号、计划和注入状态必须与授权时检查的内容一致。"""
         for entry in ("node", "middleware"):
             for field in ("injected_state", "runtime_id", "plan", "tool", "checkpoint"):
                 async def detach(request):
@@ -350,7 +350,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
         self.lookup.assert_not_awaited()
 
     async def test_sibling_call_cannot_be_rewritten_by_another_authorization(self):
-        """每个回调尝试改写另一项，串行和并发调度都不能采用被篡改的计划。"""
+        """让每项调用的回调尝试改写另一项。无论串行还是并行，都只能执行原计划。"""
         @tool
         async def record(value: str) -> str:
             """记录本轮原始值。"""
@@ -386,7 +386,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
                 self.assertFalse(options["journal"].exists())
 
     async def test_detached_injection_blocks_cached_delivery_and_reconciliation(self):
-        """复用回执和外部核实都不能使用与授权请求脱离的图状态。"""
+        """复用回执和查询服务时都必须使用授权检查过的那份图状态。"""
         for entry in ("node", "middleware"):
             for pending in (False, True):
                 journal = self.folder / f"{entry}-{pending}.db"
@@ -467,7 +467,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
                 self.post.assert_awaited_once()
 
     async def test_verified_absence_allows_only_one_new_attempt(self):
-        """先前的未生效证据不能解锁再次失联的操作。"""
+        """再次失去响应后，先前的未生效证明不能用来放行这次请求。"""
         for entry in ("node", "middleware"):
             with self.subTest(entry=entry):
                 self.post.reset_mock()
@@ -557,7 +557,7 @@ class IdentityTests(IsolatedAsyncioTestCase):
 
 class MiddlewareTests(IsolatedAsyncioTestCase):
     async def test_redispatch_validates_current_injected_state_in_both_entry_points(self):
-        """同一业务键已确认未执行时，新计划和检查点恢复都要校验当前图状态。"""
+        """即使已确认原操作未执行，从新计划或原检查点重试时也要检查当前图状态。"""
         class State(AgentState):
             available: list[str]
 
@@ -615,7 +615,7 @@ class MiddlewareTests(IsolatedAsyncioTestCase):
                 self.assertEqual(queries, calls)
 
     async def test_middleware_rechecks_invalid_input_before_creating_an_attempt(self):
-        """同一线程恢复时仍应返回可见参数错误，正确调用由框架注入隐藏参数。"""
+        """同一线程恢复时，模型可见的参数出错仍应得到反馈。合法请求中的隐藏参数由框架负责注入。"""
         class Inputs(BaseModel):
             check: str
             state: Annotated[dict, InjectedState]
@@ -655,7 +655,7 @@ class MiddlewareTests(IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("tests", "check-1", "plan")])
 
     async def test_independent_tools_run_concurrently_and_keep_separate_receipts(self):
-        """并发进入两个工具，每项保有自己的执行身份和回执。"""
+        """两个工具同时运行时，各自的执行标识和回执不能串用。"""
         both = asyncio.Event()
         identities = {}
 
@@ -689,7 +689,7 @@ class MiddlewareTests(IsolatedAsyncioTestCase):
                                  {"lint": "lint passed", "tests": "tests passed"})
 
     async def test_recovery_uses_the_policy_of_the_requested_operation(self):
-        """同一工具的读允许再试，写必须核实，同一个线程的不同消息隔离。"""
+        """同一工具可以重试读取，写入却要先核实。同一线程里的不同消息也应各自保存结果。"""
         attempts = []
         confirmed = False
 
