@@ -7,7 +7,7 @@ Use the release tag to identify the source and guides for a published version. D
 ## Prepare a version
 
 1. Set the same `project.version` in the [runtime](pyproject.toml) and [adapter](integrations/langchain/pyproject.toml). Pin the adapter's `dawnray-runtime` dependency to that exact version.
-2. Set the runtime's development status classifier to the stage determined by the version pattern below.
+2. Set the development status classifier in both packages to the stage determined by the version pattern below.
 3. Start the [changelog](CHANGELOG.md) with `## VERSION · STAGE`, substituting the exact package version and stage. The workflow uses the first section as the GitHub release notes. Include upgrade guidance and contributor credits.
 4. Check the installation commands in both READMEs, the integration guides, the [runtime description](PYPI.md), the [adapter description](integrations/langchain/README.md) and the listing checklist. Verify any published package references against the index and use the corresponding release files for installation tests.
 
@@ -23,7 +23,7 @@ For a format change, verify the fixed snapshot fixtures in the source distributi
 
 ## Build locally
 
-Start in a clean Git checkout with Python 3.12 or later and an empty `dist/` directory. Run `python -I scripts/build_release.py --check-only` to check the versions, adapter dependency, classifier and first changelog heading in `HEAD` without creating release files. Installing build tools can use the network.
+Start in a clean Git checkout with Python 3.12 or later and an empty `dist/` directory. Run `python -I scripts/build_release.py --check-only` to check the versions, adapter dependency, both classifiers and first changelog heading in `HEAD` without creating release files. Installing build tools can use the network.
 
 ```sh
 python -m pip install build mypy twine
@@ -41,7 +41,7 @@ The build reads `HEAD` and writes four files to `dist/`.
 | Wheel               | Installable runtime built from the source distribution               |
 | `SHA256SUMS.txt`    | SHA-256 digests of the three archives                                |
 
-The default build omits project URLs. For a Beta or stable build, `--repository OWNER/dawnray-runtime` adds public links to the exported runtime metadata. The documentation and changelog point to `v<VERSION>` from the package version, even before the tag exists. Use `--tag` to check that a selected tag matches this version. The checkout stays unchanged.
+The default build omits project URLs. For a Beta or stable build, `--repository OWNER/dawnray-runtime` adds public links to each package's exported metadata. Each **Documentation** link opens that package's README, and both **Changelog** links open the shared changelog. These links use `v<VERSION>` from the package version and resolve once the tag exists. Use `--tag` to check a proposed tag name without creating it. The checkout stays unchanged.
 
 ## Verify a candidate
 
@@ -74,7 +74,7 @@ A push to `main` builds both packages once. Linux, Windows and macOS (ARM64) che
 3. Run **Verify runtime** manually on that tag. Repeat the tag in `publish_tag` to request a GitHub release. Leave both upload options off for GitHub alone. For both PyPI packages, enable `publish_pypi` and `publish_langchain` in the same run.
 4. Compare the commit, artifact ID and archive digest in the candidate job summary with the reviewed build before approving `github-release`. The release job downloads that artifact by ID, checks both manifests and confirms the tag still points to the reviewed commit. A Beta becomes a prerelease and leaves the latest stable release in place.
 
-For a read-only preview, run the workflow on `main` or the tag with all inputs blank or off. The candidate job downloads the artifact and checks both manifests. Manual runs never rebuild the packages or repeat the platform tests.
+For a read-only preview before tagging, run **Verify runtime** on `main` with `publish_tag` blank and both upload options off. The candidate job downloads the artifact and checks both manifests. Compare its commit, artifact ID and digest with the successful push run. The release and PyPI jobs must be skipped. The same preview also works on a matching tag. Manual runs never rebuild the packages or repeat the platform tests.
 
 The selected commit must have a single successful `main` push run in this workflow and repository. Selection stops if the run changes during lookup or the artifact is missing, ambiguous, expired or built with a different publication setting. Artifacts are retained for 14 days.
 

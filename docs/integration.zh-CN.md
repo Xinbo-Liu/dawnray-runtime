@@ -20,12 +20,12 @@ python -m pip install .
 python -m pip install . ./integrations/langchain
 ```
 
-pip 可能需要联网下载构建工具和框架依赖。如果使用已发布的版本，请对照同一版本[源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases)里的指南和示例。下文命令中的 `VERSION` 要替换成版本号，去掉标签开头的 `v`。
+pip 可能需要联网下载构建工具和框架依赖。`main` 分支中的改动可能尚未发布到 PyPI。使用发行包时，请查阅对应版本[源码压缩包](https://github.com/Xinbo-Liu/dawnray-runtime/releases)中的指南和示例。将下文命令中的 `VERSION` 替换为已发布的软件包版本号，去掉标签开头的 `v`。
 
 ### 从 PyPI 安装
 
 - 只需要[核心包](https://pypi.org/project/dawnray-runtime/)时，运行 `python -m pip install "dawnray-runtime==VERSION"`。
-- 需要[适配器](https://pypi.org/project/langchain-dawnray/)时，运行 `python -m pip install "langchain-dawnray==VERSION"`。pip 会一并安装同版本的核心包，请先确认两个包都已发布该版本。
+- 需要[适配器](https://pypi.org/project/langchain-dawnray/)时，先选择两个包都已发布的版本，再运行 `python -m pip install "langchain-dawnray==VERSION"`。pip 会自动安装同版本的核心包和所需的框架依赖。
 
 ### 离线安装
 

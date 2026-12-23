@@ -4,16 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "langchain-dawnray"
-version = "0.1.0b3"
+version = "1.0.0"
 description = "Recover LangGraph and LangChain tool calls after a lost reply"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "dawnray-runtime==0.1.0b3",
+    "dawnray-runtime==1.0.0",
     "langchain<2,>=1.6",
-    "langgraph<2,>=1.3",
+    "langgraph<2,>=1.3.2",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3 :: Only",
 ]
 
 [tool.setuptools.packages.find]

@@ -41,7 +41,9 @@ python -m pip install .
 python -m pip install . ./integrations/langchain
 ```
 
-For a published version, see [PyPI and offline installation](docs/integration.md#installation). Before switching versions, [finish outstanding operations](docs/integration.md#snapshot-format-and-upgrades) with the packages, journal and checkpoints that recorded them.
+The version on `main` may be ahead of [published releases](https://github.com/Xinbo-Liu/dawnray-runtime/releases). For [PyPI or offline installation](docs/integration.md#published-packages), use the guide for the release you install. The adapter requires the same version of the runtime.
+
+Before upgrading, [finish or reconcile outstanding operations](docs/integration.md#snapshot-format-and-upgrades) with their original packages, journal and checkpoints. Use the new version for new operations.
 
 ## Choose an entry point
 

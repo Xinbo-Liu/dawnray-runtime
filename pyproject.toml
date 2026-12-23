@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dawnray-runtime"
-version = "0.1.0b3"
+version = "1.0.0"
 description = "Recover interrupted agent tool calls with durable receipts and per-operation retry policies"
 readme = "PYPI.md"
 keywords = ["agents", "asyncio", "tool-calling", "recovery", "idempotency"]
@@ -13,7 +13,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: AsyncIO",
     "Programming Language :: Python :: 3 :: Only",
 ]

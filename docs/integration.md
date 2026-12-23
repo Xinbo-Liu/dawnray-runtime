@@ -18,11 +18,11 @@ For LangChain or LangGraph, install both packages in one step instead. Import th
 python -m pip install . ./integrations/langchain
 ```
 
-Pip may download build tools and framework dependencies. For a published version, use the guide and examples from its [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases). Replace `VERSION` in the commands below with that release's package version, without the `v` prefix.
+Pip may download build tools and framework dependencies. A checkout of `main` may include changes that have yet to reach PyPI. For a published version, use the guide and examples from the matching [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases). Replace `VERSION` below with the published package version, without the `v` prefix.
 
 ### Published packages
 
-Choose `python -m pip install "dawnray-runtime==VERSION"` for the [core](https://pypi.org/project/dawnray-runtime/) or `python -m pip install "langchain-dawnray==VERSION"` for the [adapter](https://pypi.org/project/langchain-dawnray/). The adapter requires the same version of the runtime. Check both package pages before selecting a release for a graph.
+Choose `python -m pip install "dawnray-runtime==VERSION"` for the [core](https://pypi.org/project/dawnray-runtime/) or `python -m pip install "langchain-dawnray==VERSION"` for the [adapter](https://pypi.org/project/langchain-dawnray/). For the adapter, choose a version available on both package pages. Pip installs the matching runtime and framework dependencies automatically.
 
 ### Offline installation
 

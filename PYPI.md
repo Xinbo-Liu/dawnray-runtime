@@ -6,7 +6,7 @@ Python 3.12+ · Standard library only · MIT
 
 ## Installation
 
-Choose one command in a fresh Python 3.12+ environment. Replace `VERSION` with the release shown on the package page.
+Choose one command in a fresh Python 3.12+ environment. Replace `VERSION` with a published package version. For the adapter, choose a version available for both packages.
 
 For [Python tools and agents](https://pypi.org/project/dawnray-runtime/), install the runtime and import `dawnray_runtime`.
 
@@ -20,7 +20,7 @@ For [LangChain or LangGraph](https://pypi.org/project/langchain-dawnray/), insta
 python -m pip install "langchain-dawnray==VERSION"
 ```
 
-[Integration guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.md) · [简体中文](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/docs/integration.zh-CN.md) · [Release files and checksums](https://github.com/Xinbo-Liu/dawnray-runtime/releases)
+The **Documentation** link on this package page opens the guide for this version, with links to the English and Simplified Chinese integration guides. The matching [GitHub release](https://github.com/Xinbo-Liu/dawnray-runtime/releases) includes the source ZIP, examples and checksums.
 
 ## Use an existing tool
 
@@ -71,9 +71,11 @@ operations = (
 )
 ```
 
-For a tool registered with these operations, the engine may repeat a read. An unconfirmed write blocks the job with `tool_result_unknown`. With `ToolExecutor`, specify the policy through `recovery` and handle `ToolOutcomeUnknown` on recovery.
+For a tool registered with these operations, the engine may repeat a read. An unconfirmed write blocks the job with `tool_result_unknown`. With `ToolExecutor`, specify the policy through `recovery` and handle `ToolOutcomeUnknown` on recovery while the operation still has time.
 
 A trusted read-only lookup can return a confirmed receipt, `None` for insufficient evidence or `NotApplied()` when the provider guarantees no prior attempt took effect or can complete later. A missing search result alone cannot establish that guarantee.
+
+A timeout or cancellation can leave a request or journal transaction in progress. Wait for the worker and pending writes to finish, then reload the journal. A saved receipt can still be read with permission after the deadline.
 
 For SQLite journals, use `dawnray_runtime.inspection.read_tool_history` to trace registrations and confirmations across model turns. After expiry, `inspect_expired` can check a pending write with separate read access. Its observation never authorizes a retry or resumes dependent work. The matching source archive includes the local experiment `python examples/07_lost_reply.py`.
 
@@ -83,4 +85,4 @@ For SQLite journals, use `dawnray_runtime.inspection.read_tool_history` to trace
 
 ## Upgrading
 
-Snapshots use format v1. Keep unversioned or unsupported records intact. Finish pending operations with the original packages, journal, checkpoints and identity settings. Switching keys or storage can repeat a write. See the [changelog](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/CHANGELOG.md) for release-specific changes.
+Snapshots use format v1. Keep unversioned or unsupported records intact. Finish pending operations with the original packages, journal, checkpoints and identity settings. Switching keys or storage can repeat a write. The **Changelog** link on this package page covers the changes in this version.

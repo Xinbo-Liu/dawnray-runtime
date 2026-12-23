@@ -12,9 +12,9 @@ From the repository root, install both packages in a fresh environment.
 python -m pip install . ./integrations/langchain
 ```
 
-For a published release, replace `VERSION` with the version on the [adapter package page](https://pypi.org/project/langchain-dawnray/) and run `python -m pip install "langchain-dawnray==VERSION"`. Pip installs the same version of [dawnray-runtime](https://pypi.org/project/dawnray-runtime/) and the required LangChain and LangGraph dependencies.
+For PyPI installation, choose a version published for both [langchain-dawnray](https://pypi.org/project/langchain-dawnray/) and [dawnray-runtime](https://pypi.org/project/dawnray-runtime/). Replace `VERSION` in `python -m pip install "langchain-dawnray==VERSION"` with that version. Pip installs the matching runtime and the required LangChain and LangGraph dependencies.
 
-Import the node from `langchain_dawnray` and the middleware from `langchain_dawnray.middleware`. The adapter source distribution includes [the middleware guide](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/integrations/langchain/middleware.md) and [the cross-process example](https://github.com/Xinbo-Liu/dawnray-runtime/blob/main/integrations/langchain/examples/README.md).
+Import the node from `langchain_dawnray` and the middleware from `langchain_dawnray.middleware`. For the middleware guide and cross-process example, see `middleware.md` and `examples/README.md` in the adapter source distribution. The [source ZIP](https://github.com/Xinbo-Liu/dawnray-runtime/releases) for the same release contains both under `integrations/langchain/`.
 
 ## Add the node
 
@@ -138,7 +138,11 @@ Isolate the journal and checkpointer by application and tenant. Restrict access 
 
 ## 中文说明
 
-如果各项调用的参数已经确定，但必须按顺序执行，请使用 `DawnrayToolNode`。若各项调用互不依赖，可以用 `RecoveryMiddleware` 保留 `create_agent` 的并行调度。在 Python 3.12 或更高版本的虚拟环境中，从仓库根目录运行 `python -m pip install . ./integrations/langchain` 即可安装两者。
+如果各项调用的参数已经确定，但必须按顺序执行，请使用 `DawnrayToolNode`。若各项调用互不依赖，可以用 `RecoveryMiddleware` 保留 `create_agent` 的并行调度。
+
+请在 Python 3.12 或更高版本的虚拟环境中安装。使用源码时，在仓库根目录运行 `python -m pip install . ./integrations/langchain`。
+
+从 PyPI 安装时，请先选择[适配器](https://pypi.org/project/langchain-dawnray/)和[核心包](https://pypi.org/project/dawnray-runtime/)都已发布的版本。将 `VERSION` 替换为该版本号后，运行 `python -m pip install "langchain-dawnray==VERSION"`。pip 会一并安装同版本的核心包和所需的框架依赖。
 
 例如，通知必须等评论发布成功后才能发送。节点按已保存的计划逐项执行，返回时才将整批 `ToolMessage` 一起交给图。同一批次中，后续工具从图状态读到的仍是执行前的消息。如果通知需要新生成的评论编号，请在后续图步骤中从回执读取编号，将它写入通知参数，保存新计划后再执行。
 

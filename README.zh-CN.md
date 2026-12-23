@@ -41,7 +41,9 @@ python -m pip install .
 python -m pip install . ./integrations/langchain
 ```
 
-使用发行包时，请参阅 [PyPI 与离线安装](docs/integration.zh-CN.md#安装)。升级前，请使用原版本读取原有日志和检查点，[处理尚未结束的操作](docs/integration.zh-CN.md#快照格式与升级)。
+`main` 分支可能包含尚未发布的改动。选择 [PyPI 或离线安装](docs/integration.zh-CN.md#从-pypi-安装)时，请查阅[对应版本](https://github.com/Xinbo-Liu/dawnray-runtime/releases)的指南。适配器与核心包的版本必须一致。
+
+升级前，请沿用原版本、日志和检查点，[处理尚未完成的操作](docs/integration.zh-CN.md#快照格式与升级)。升级后，新版本只接收新操作。
 
 ## 选择接入方式
 

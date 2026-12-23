@@ -34,21 +34,29 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "README.md"):
                 guide(path)
 
-    def test_adapter_must_have_the_same_version_and_exact_pin(self) -> None:
-        check = _BUILD["check_adapter_version"]
+    def test_adapter_must_match_the_release_and_pin_the_runtime(self) -> None:
+        check = _BUILD["check_release_metadata"]
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            release = 'classifiers = ["Development Status :: 5 - Production/Stable"]\n'
+            (root / "pyproject.toml").write_text('[project]\nversion = "1.0.0"\n' + release, encoding="utf-8")
+            (root / "CHANGELOG.md").write_text("## 1.0.0 · Stable\n", encoding="utf-8")
             manifest = root / "integrations/langchain/pyproject.toml"
             manifest.parent.mkdir(parents=True)
-            for version, pin in (("0.1.0b2", "==0.1.0b2"), ("0.1.0b3", "==0.1.0b2"),
-                                 ("0.1.0b2", "==0.1.0b1"), ("0.1.0b2", ">=0.1.0b2")):
-                manifest.write_text(f'[project]\nname = "langchain-dawnray"\nversion = "{version}"\n'
-                                    f'dependencies = ["dawnray-runtime{pin}"]\n', encoding="utf-8")
-                if version == "0.1.0b2" and pin == "==0.1.0b2":
-                    check(root, version)
-                else:
-                    with self.assertRaisesRegex(ValueError, "adapter version"):
-                        check(root, "0.1.0b2")
+            adapter = ('[project]\nname = "langchain-dawnray"\nversion = "1.0.0"\n'
+                       'dependencies = ["dawnray-runtime==1.0.0"]\n' + release)
+            manifest.write_text(adapter, encoding="utf-8")
+            check(root, "Stable")
+            for stale in (
+                adapter.replace('version = "1.0.0"', 'version = "0.1.0b3"'),
+                adapter.replace("==1.0.0", "==0.1.0b3"),
+                adapter.replace("==1.0.0", ">=1.0.0"),
+                adapter.replace("5 - Production/Stable", "4 - Beta"),
+                adapter.replace(release, ""),
+            ):
+                with self.subTest(adapter=stale), self.assertRaises(ValueError):
+                    manifest.write_text(stale, encoding="utf-8")
+                    check(root, "Stable")
 
     def test_adapter_metadata_checks_built_version_and_runtime_pin(self) -> None:
         check = _VERIFY["check_metadata"]
@@ -99,6 +107,9 @@ class ReleasePolicyTests(unittest.TestCase):
             base = f"https://github.com/example/{name}/blob/v{version}"
             self.assertEqual(urls["Documentation"], base + "/README.md")
             self.assertEqual(urls["Changelog"], base + "/CHANGELOG.md")
+            adapter = tomllib.loads(links("example/" + name, name, version, Path("integrations/langchain")))
+            self.assertEqual(adapter["project"]["urls"]["Documentation"],
+                             base + "/integrations/langchain/README.md")
 
     def test_release_classifier_and_first_changelog_entry_match_the_version(self) -> None:
         """GitHub 取首节作为发布说明，历史小节的版本和阶段可以不同。"""
@@ -110,6 +121,10 @@ class ReleasePolicyTests(unittest.TestCase):
                 "pyproject.toml": ('[project]\nversion = "0.1.0b1"\n'
                                    'classifiers = ["Development Status :: 4 - Beta"]\n'),
             }
+            adapter = root / "integrations/langchain/pyproject.toml"
+            adapter.parent.mkdir(parents=True)
+            adapter.write_text(files["pyproject.toml"] + 'name = "langchain-dawnray"\n'
+                               'dependencies = ["dawnray-runtime==0.1.0b1"]\n', encoding="utf-8")
             for name, text in files.items():
                 (root / name).write_text(text, encoding="utf-8")
             check(root, "Beta")

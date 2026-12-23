@@ -29,30 +29,32 @@ def release_channel(version: str, tag: str, *, public: bool) -> str:
 
 
 def check_release_metadata(root: Path, channel: str) -> None:
-    """发布流程会把变更记录的第一节用作发布说明，因此要同时核对该节标题和软件包的发行分类。"""
-    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    """两个包共用一个版本和一份发行说明。分类、精确依赖和变更记录首节都要与该版本一致。"""
     status = {"Alpha": "3 - Alpha", "Beta": "4 - Beta", "Stable": "5 - Production/Stable"}[channel]
-    classifiers = [c for c in project["classifiers"] if c.startswith("Development Status :: ")]
-    if classifiers != ["Development Status :: " + status]:
-        raise ValueError(f"pyproject.toml must declare {status}")
-    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    latest = re.search(r"^## (.+)$", changelog, re.MULTILINE)
-    expected = f"{project['version']} · {channel}"
-    if not latest or latest[1] != expected:
-        raise ValueError(f"CHANGELOG.md must start with {expected}")
 
+    def read_project(directory: Path) -> dict:
+        config = directory / "pyproject.toml"
+        project = tomllib.loads(config.read_text(encoding="utf-8"))["project"]
+        classifiers = [c for c in project.get("classifiers", []) if c.startswith("Development Status :: ")]
+        if classifiers != ["Development Status :: " + status]:
+            raise ValueError(f"{config.relative_to(root)} must declare {status}")
+        return project
 
-def check_adapter_version(root: Path, version: str) -> None:
-    """确保核心包、适配器和适配器声明的核心包依赖都指向本次构建的同一版本。"""
-    config = root / _ADAPTER / "pyproject.toml"
-    adapter = tomllib.loads(config.read_text(encoding="utf-8"))["project"]
+    version = read_project(root)["version"]
+    adapter = read_project(root / _ADAPTER)
     pins = [d for d in adapter["dependencies"] if re.match(r"(?i)^dawnray[-_.]+runtime(?![\w.-])", d.strip())]
     if (adapter["name"] != "langchain-dawnray" or adapter["version"] != version
             or pins != [f"dawnray-runtime=={version}"]):
         raise ValueError("adapter version and exact runtime dependency must match the release")
 
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    latest = re.search(r"^## (.+)$", changelog, re.MULTILINE)
+    expected = f"{version} · {channel}"
+    if not latest or latest[1] != expected:
+        raise ValueError(f"CHANGELOG.md must start with {expected}")
 
-def project_links(repository: str, name: str, version: str) -> str:
+
+def project_links(repository: str, name: str, version: str, directory: Path = Path()) -> str:
     """公开包在创建标签前构建。按版本生成文档链接，发布时就无需重新打包。私有构建省略项目地址。"""
     if not repository:
         return ""
@@ -61,13 +63,14 @@ def project_links(repository: str, name: str, version: str) -> str:
         raise ValueError("expected the public repository owner and project name")
     url = f"https://github.com/{repository}"
     tree = f"{url}/blob/v{version}"
+    guide = (directory / "README.md").as_posix()
     return (
         f'\n[project.urls]\nRepository = "{url}"\nIssues = "{url}/issues"\n'
-        f'Documentation = "{tree}/README.md"\nChangelog = "{tree}/CHANGELOG.md"\n'
+        f'Documentation = "{tree}/{guide}"\nChangelog = "{tree}/CHANGELOG.md"\n'
     )
 
 
-def build_packages(checkout: Path, dist: Path, *, isolated: bool, source: Path | None = None) -> None:
+def build_packages(checkout: Path, dist: Path, *, isolated: bool, links: str, source: Path | None = None) -> None:
     """从同一提交导出的源码构建两个包。各自的校验清单名称不同，可以放在同一发布页。"""
     dist.mkdir(exist_ok=True)
     if any(dist.iterdir()):
@@ -75,6 +78,10 @@ def build_packages(checkout: Path, dist: Path, *, isolated: bool, source: Path |
     paths = []
     if source is not None:
         paths.append(Path(shutil.copyfile(source, dist / source.name)))
+    # 核心包的源码发行包也包含适配器源码。只在构建各自的包时追加链接，保留嵌套项目的原始配置。
+    if links:
+        with (checkout / "pyproject.toml").open("a", encoding="utf-8", newline="\n") as config:
+            config.write(links)
     command = [sys.executable, "-I", "-m", "build", "--outdir", str(dist)]
     if not isolated:
         command.append("--no-isolation")
@@ -119,19 +126,15 @@ def main() -> None:
         checkout = Path(directory) / prefix
         try:
             check_release_metadata(checkout, channel)
-            check_adapter_version(checkout, version)
         except ValueError as error:
             parser.error(str(error))
         if args.check_only:
             print(channel)
             return
-        if links:
-            with (checkout / "pyproject.toml").open("a", encoding="utf-8", newline="\n") as config:
-                config.write(links)
-        build_packages(checkout, dist, isolated=not args.no_isolation, source=archive_path)
+        build_packages(checkout, dist, isolated=not args.no_isolation, links=links, source=archive_path)
         if args.adapter_dir:
             build_packages(checkout / _ADAPTER, args.adapter_dir.resolve(),
-                           isolated=not args.no_isolation)
+                           isolated=not args.no_isolation, links=project_links(args.repository, name, version, _ADAPTER))
 
 
 if __name__ == "__main__":

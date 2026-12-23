@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.0.0 · Stable
+
+Dawnray 1.0 pairs the standard-library runtime with an optional LangChain and LangGraph adapter. Both require Python 3.12 or later. Installing `langchain-dawnray` selects the same version of `dawnray-runtime`.
+
+### Recovery after a timeout or cancellation
+
+- When an operation expires during execution, the engine stops dispatching work. After the last worker exits, the task tree shares one second to record unresolved calls as blocked. The resulting `job_blocked` events identify the original attempts. This interval allows no further tool calls or retries.
+- A confirmed receipt remains available even if the caller received a timeout. If saving blocked states times out (`deadline_finalization_timeout`) or a commit is uncertain (`journal_commit_unknown`), wait for pending writes to finish and reload the journal. After expiry, use `inspect_expired` or the adapter's `inspect_expired_tool` to check an unresolved write without resuming the workflow.
+- Cancelling the task awaiting `run()` propagates its first `CancelledError`. Cancellation alone does not start deadline cleanup. If the engine already detected expiry, cleanup continues without extending its budget. Requests already sent and transactions in progress can still take effect.
+- If a callback misses its deadline, the earliest runtime timeout in that callback determines the timeout reason. A timeout handled within the callback's budget does not affect subsequent calls.
+
+### Upgrading from Beta
+
+The adapter now declares LangGraph 1.3.2 as its minimum, matching the requirement of LangChain 1.6.0. If you lock framework versions, resolve LangChain and LangGraph together.
+
+Snapshot format v1 is unchanged. Finish or reconcile outstanding operations with the packages, journal, graph checkpoints and identity settings that recorded them. Keep dependent work on hold while a write remains uncertain. Start new operations with the new version. Changing keys or storage to bypass an unresolved call can repeat the write.
+
+### 中文升级说明
+
+适配器将 LangGraph 的最低版本调整为 1.3.2，与 LangChain 1.6.0 的要求一致。若项目锁定了框架版本，请同时检查两者的兼容性。
+
+本版沿用 v1 快照格式。升级前，请用原版本、日志、图检查点和身份配置处理未完成的操作。若写入结果仍待核实，请暂停依赖该结果的步骤。更换业务键或日志可能导致重复写入。
+
+操作到期后，引擎停止派发新请求。最后一个工作任务退出后，整棵任务树共用一秒记录待核实的调用。应用主动取消时，调用方收到原始取消异常。若引擎此前已确认到期，收尾会继续，但时限不变。
+
+超时或取消后，已发出的请求仍可能生效。若保存阻塞状态超时（`deadline_finalization_timeout`）或提交结果不明（`journal_commit_unknown`），请等后台写入结束后重读日志，复用已确认的回执。对已过期且结果不明的写入，可用 `inspect_expired` 或适配器的 `inspect_expired_tool` 做只读核实。
+
+### Contributors
+
+Thanks to the Dawnray Runtime contributors for the recovery tests, integration examples and bilingual guides.
+
 ## 0.1.0b3 · Beta
 
 ### Recovery and upgrades
